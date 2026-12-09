@@ -1,6 +1,8 @@
 import os, requests, urllib3
 urllib3.disable_warnings()
 
+VPN_NAME = "tv1n-vpn"  # <-- Впишите сюда название вашего сервиса
+
 api_url = os.environ["H1_API_URL"].rstrip("/")
 api_token = os.environ["H1_API_TOKEN"]
 headers = {"Authorization": f"Bearer {api_token}"}
@@ -23,7 +25,11 @@ for client in clients:
     if uuid and isinstance(sub_url, str) and sub_url.startswith("http"):
         sub_resp = requests.get(sub_url, headers=sub_headers, verify=False, timeout=15)
         text = sub_resp.text.strip()
-        print(f"{uuid}: status={sub_resp.status_code}, len={len(text)}, starts={text[:20]}")
         if sub_resp.status_code == 200 and text and not text.startswith("<"):
+            meta_lines = [f"#profile-title: {VPN_NAME}"]
+            userinfo = sub_resp.headers.get("subscription-userinfo") or sub_resp.headers.get("Subscription-Userinfo")
+            if userinfo:
+                meta_lines.append(f"#subscription-userinfo: {userinfo}")
+            full_content = "\n".join(meta_lines) + "\n" + text
             with open(f"{uuid}.txt", "w", encoding="utf-8") as f:
-                f.write(text)
+                f.write(full_content)
