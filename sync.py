@@ -4,6 +4,7 @@ urllib3.disable_warnings()
 api_url = os.environ["H1_API_URL"].rstrip("/")
 api_token = os.environ["H1_API_TOKEN"]
 headers = {"Authorization": f"Bearer {api_token}"}
+sub_headers = {"User-Agent": "Happ/1.0 (v2rayNG)"}
 
 resp = requests.get(f"{api_url}/clients", headers=headers, verify=False, timeout=15)
 data = resp.json() if resp.status_code == 200 else []
@@ -20,8 +21,9 @@ for client in clients:
     sub_url = client.get("sub_url") or client.get("subscription_url") or client.get("link")
     
     if uuid and isinstance(sub_url, str) and sub_url.startswith("http"):
-        sub_resp = requests.get(sub_url, verify=False, timeout=15)
-        if sub_resp.status_code == 200 and sub_resp.text.strip():
+        sub_resp = requests.get(sub_url, headers=sub_headers, verify=False, timeout=15)
+        text = sub_resp.text.strip()
+        print(f"{uuid}: status={sub_resp.status_code}, len={len(text)}, starts={text[:20]}")
+        if sub_resp.status_code == 200 and text and not text.startswith("<"):
             with open(f"{uuid}.txt", "w", encoding="utf-8") as f:
-                f.write(sub_resp.text.strip())
-            print(f"Downloaded sub for {uuid}")
+                f.write(text)
