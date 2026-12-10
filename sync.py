@@ -5,12 +5,8 @@ import urllib3
 
 urllib3.disable_warnings()
 
-api_url = (os.getenv("HI_API_URL") or "").rstrip("/")
-api_token = os.getenv("HI_API_TOKEN") or ""
-
-if not api_url or not api_token:
-    print("Ошибка: не найдены секреты. Доступные переменные:", [k for k in os.environ if "API" in k or "HI" in k])
-    exit(1)
+api_url = (os.getenv("H1_API_URL") or os.getenv("HI_API_URL") or "").rstrip("/")
+api_token = os.getenv("H1_API_TOKEN") or os.getenv("HI_API_TOKEN") or ""
 
 headers = {"Authorization": f"Bearer {api_token}"}
 sub_headers = {"User-Agent": "Happ/1.0 (v2rayNG)"}
