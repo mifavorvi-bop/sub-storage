@@ -1,8 +1,8 @@
-import os, requests, urllib3
+import os, base64, requests, urllib3
 urllib3.disable_warnings()
 
-api_url = os.environ["H1_API_URL"].rstrip("/")
-api_token = os.environ["H1_API_TOKEN"]
+api_url = os.environ["HI_API_URL"].rstrip("/")
+api_token = os.environ["HI_API_TOKEN"]
 headers = {"Authorization": f"Bearer {api_token}"}
 sub_headers = {"User-Agent": "Happ/1.0 (v2rayNG)"}
 
@@ -19,10 +19,18 @@ for client in clients:
         continue
     uuid = client.get("uuid") or client.get("id") or client.get("sub_id")
     sub_url = client.get("sub_url") or client.get("subscription_url") or client.get("link")
-    
+
     if uuid and isinstance(sub_url, str) and sub_url.startswith("http"):
         sub_resp = requests.get(sub_url, headers=sub_headers, verify=False, timeout=15)
         text = sub_resp.text.strip()
+        if text.startswith("aHR0c"):
+            try:
+                decoded = base64.b64decode(text + "==").decode("utf-8").strip()
+                if decoded.startswith("http"):
+                    sub_resp = requests.get(decoded, headers=sub_headers, verify=False, timeout=15)
+                    text = sub_resp.text.strip()
+            except Exception:
+                pass
         if sub_resp.status_code == 200 and text and not text.startswith("<"):
             with open(f"{uuid}.txt", "w", encoding="utf-8") as f:
                 f.write(text)
