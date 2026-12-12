@@ -1,8 +1,5 @@
 """
-sync.py — серверная часть. Запускается в GitHub Actions.
-Даёт: зеркала+DoH+TXT, ретраи/джиттер/пул UA, кэш last-good, атомарную запись,
-      публикацию в CF KV + purge jsDelivr + GitLab-зеркало.
-Не даёт: обход блокировки старой ссылки внутри закрытого клиента (это клиент/устройство).
+sync.py — серверная часть. Читает секреты H1_* и HI_* (оба префикса).
 """
 import os, re, json, base64, random, socket, time, subprocess
 import urllib3
@@ -14,9 +11,16 @@ from urllib3.util.retry import Retry
 
 urllib3.disable_warnings()
 
-VERIFY_TLS = os.getenv("HI_VERIFY_TLS", "0") == "1"
-API_TOKEN  = os.getenv("HI_API_TOKEN") or ""
-BOOTSTRAP  = os.getenv("HI_BOOTSTRAP_DOMAIN") or ""
+def _env(*names):
+    for n in names:
+        v = os.getenv(n)
+        if v: return v
+    return ""
+
+VERIFY_TLS = _env("HI_VERIFY_TLS", "H1_VERIFY_TLS") == "1"
+API_TOKEN  = _env("H1_API_TOKEN", "HI_API_TOKEN")
+URLS_RAW   = _env("H1_API_URLS", "HI_API_URLS", "H1_API_URL", "HI_API_URL")
+BOOTSTRAP  = _env("H1_BOOTSTRAP_DOMAIN", "HI_BOOTSTRAP_DOMAIN")
 GH_REPO    = os.getenv("GH_REPO") or ""
 CF_ACCOUNT = os.getenv("CF_ACCOUNT") or ""
 CF_KV      = os.getenv("CF_KV") or ""
@@ -26,6 +30,10 @@ GL_REPO    = os.getenv("GL_REPO") or ""
 OUT_DIR    = Path(os.getenv("HI_OUT_DIR", "."))
 CACHE_DIR  = Path(os.getenv("HI_CACHE_DIR", ".cache_sync"))
 OUT_DIR.mkdir(parents=True, exist_ok=True); CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+# диагностика: какие имена секретов реально видны (значения НЕ печатаем)
+print("[env]", {n: bool(os.getenv(n)) for n in
+      ("H1_API_URL", "HI_API_URL", "H1_API_TOKEN", "HI_API_TOKEN")})
 
 UA = ["Happ/1.0 (v2rayNG)",
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
@@ -58,8 +66,7 @@ def _gai(host, port, *a, **kw):
 socket.getaddrinfo = _gai
 
 def panel_mirrors():
-    raw = os.getenv("HI_API_URLS") or os.getenv("HI_API_URL") or ""
-    ms = [u.strip().rstrip("/") for u in re.split(r"[,\s]+", raw) if u.strip()]
+    ms = [u.strip().rstrip("/") for u in re.split(r"[,\s]+", URLS_RAW) if u.strip()]
     if BOOTSTRAP:
         for t in doh(BOOTSTRAP, "TXT"):
             for u in re.findall(r"https?://[^\s\"']+", t):
@@ -103,7 +110,7 @@ def publish(uuid, data):
 def main():
     ms = panel_mirrors()
     if not ms:
-        print("HI_API_URL / HI_API_URLS не заданы — выход"); return
+        print("H1_API_URL / HI_API_URL не заданы — выход"); return
     for m in ms:
         h = urlsplit(m).hostname
         if h: _DOH_HOSTS.add(h)
