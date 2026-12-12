@@ -31,7 +31,6 @@ OUT_DIR    = Path(os.getenv("HI_OUT_DIR", "."))
 CACHE_DIR  = Path(os.getenv("HI_CACHE_DIR", ".cache_sync"))
 OUT_DIR.mkdir(parents=True, exist_ok=True); CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
-# диагностика: какие имена секретов реально видны (значения НЕ печатаем)
 print("[env]", {n: bool(os.getenv(n)) for n in
       ("H1_API_URL", "HI_API_URL", "H1_API_TOKEN", "HI_API_TOKEN")})
 
@@ -130,13 +129,16 @@ def main():
         print("[cache] список клиентов из кэша")
     data = json.loads(raw_clients)
     clients = (data.get("clients") or data.get("data") or data.get("items") or list(data.values())) if isinstance(data, dict) else data
+    print(f"[list] всего клиентов в /clients: {len(clients)}")
 
-    written = []
+    ok, denied, errored, skipped = [], [], [], []
     for c in clients:
-        if not isinstance(c, dict): continue
+        if not isinstance(c, dict):
+            skipped.append("?"); continue
         uuid = c.get("uuid") or c.get("id") or c.get("sub_id")
         sub = c.get("sub_url") or c.get("subscription_url") or c.get("link")
-        if not uuid or not isinstance(sub, str) or not sub.startswith("http"): continue
+        if not uuid or not isinstance(sub, str) or not sub.startswith("http"):
+            skipped.append(str(uuid)); continue
         uuid = re.sub(r"[^\w.-]", "_", str(uuid))
         h = urlsplit(sub).hostname
         if h: _DOH_HOSTS.add(h)
@@ -152,23 +154,34 @@ def main():
             if r.status_code == 200 and text and not text.startswith("<"):
                 write_atomic(OUT_DIR / f"{uuid}.txt", text)
                 cache_put(f"sub_{uuid}.txt", text.encode())
-                publish(uuid, text.encode()); written.append(uuid)
-            else: raise ValueError(f"status {r.status_code}")
+                publish(uuid, text.encode()); ok.append(uuid)
+            elif r.status_code == 403:
+                denied.append(uuid); print(f"[403] {uuid} — панель отказала (неактивен/права/лимит)")
+            else:
+                errored.append(uuid); print(f"[{r.status_code}] {uuid} — last-known-good")
+                out = OUT_DIR / f"{uuid}.txt"
+                if not out.exists():
+                    cb = cache_get(f"sub_{uuid}.txt")
+                    if cb: write_atomic(out, cb.decode("utf-8", errors="ignore"))
         except Exception as e:
-            print(f"[sub] {uuid}: {e} — last-known-good")
+            errored.append(uuid); print(f"[err] {uuid}: {e} — last-known-good")
             out = OUT_DIR / f"{uuid}.txt"
             if not out.exists():
                 cb = cache_get(f"sub_{uuid}.txt")
                 if cb: write_atomic(out, cb.decode("utf-8", errors="ignore"))
         time.sleep(random.uniform(0.3, 1.6))
 
-    if GL_TOKEN and GL_REPO and written:
+    if GL_TOKEN and GL_REPO and ok:
         try:
             subprocess.run(["git", "push", "--force",
                             f"https://oauth2:{GL_TOKEN}@gitlab.com/{GL_REPO}.git", "main"],
                            check=False, timeout=120)
         except Exception as e: print(f"[gitlab] {e}")
-    print(f"готово: {len(written)} подписок обновлено и опубликовано")
+
+    print("=" * 50)
+    print(f"ИТОГО: всего={len(clients)}  обновлено(200)={len(ok)}  "
+          f"403_панель={len(denied)}  ошибки={len(errored)}  пропущено={len(skipped)}")
+    print(f"готово: {len(ok)} подписок обновлено и опубликовано")
 
 if __name__ == "__main__":
     main()
