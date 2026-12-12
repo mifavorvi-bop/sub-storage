@@ -17,7 +17,6 @@ jobs:
           python-version: '3.11'
       - run: pip install requests
 
-      # кэш last-good МЕЖДУ запусками (раннер каждый раз чистый)
       - uses: actions/cache@v4
         with:
           path: .cache_sync
@@ -25,11 +24,15 @@ jobs:
           restore-keys: sub-cache-
 
       - env:
+          H1_API_URL: ${{ secrets.H1_API_URL }}
           HI_API_URL: ${{ secrets.HI_API_URL }}
+          H1_API_TOKEN: ${{ secrets.H1_API_TOKEN }}
           HI_API_TOKEN: ${{ secrets.HI_API_TOKEN }}
-          GH_REPO: ${{ github.repository }}
+          H1_API_URLS: ${{ secrets.H1_API_URLS }}
           HI_API_URLS: ${{ secrets.HI_API_URLS }}
+          H1_BOOTSTRAP_DOMAIN: ${{ secrets.H1_BOOTSTRAP_DOMAIN }}
           HI_BOOTSTRAP_DOMAIN: ${{ secrets.HI_BOOTSTRAP_DOMAIN }}
+          GH_REPO: ${{ github.repository }}
           CF_ACCOUNT: ${{ secrets.CF_ACCOUNT }}
           CF_KV: ${{ secrets.CF_KV }}
           CF_TOKEN: ${{ secrets.CF_TOKEN }}
