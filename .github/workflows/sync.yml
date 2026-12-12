@@ -16,12 +16,29 @@ jobs:
         with:
           python-version: '3.11'
       - run: pip install requests
+
+      # кэш last-good МЕЖДУ запусками (раннер каждый раз чистый)
+      - uses: actions/cache@v4
+        with:
+          path: .cache_sync
+          key: sub-cache-${{ github.run_id }}
+          restore-keys: sub-cache-
+
       - env:
-          H1_API_URL: ${{ secrets.H1_API_URL }}
-          H1_API_TOKEN: ${{ secrets.H1_API_TOKEN }}
+          HI_API_URL: ${{ secrets.HI_API_URL }}
+          HI_API_TOKEN: ${{ secrets.HI_API_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          HI_API_URLS: ${{ secrets.HI_API_URLS }}
+          HI_BOOTSTRAP_DOMAIN: ${{ secrets.HI_BOOTSTRAP_DOMAIN }}
+          CF_ACCOUNT: ${{ secrets.CF_ACCOUNT }}
+          CF_KV: ${{ secrets.CF_KV }}
+          CF_TOKEN: ${{ secrets.CF_TOKEN }}
+          GL_TOKEN: ${{ secrets.GL_TOKEN }}
+          GL_REPO: ${{ secrets.GL_REPO }}
         run: python sync.py
+
       - run: |
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@https://github.com"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
           git add *.txt
           git diff --quiet && git diff --staged --quiet || (git commit -m "Update subs" && git push)
