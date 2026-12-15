@@ -1,8 +1,8 @@
 """
 sync.py — серверная часть синхронизации подписок.
 Читает секреты H1_* и HI_* (оба префикса).
-Максимальная защита: fallback на кэш, прямые IP, множественные стратегии парсинга,
-фиксированное имя выходного файла tv1n-vpn.txt.
+Приоритетный User-Agent: Happ/1.0 (панель H1Cloud режет остальные).
+Максимальная защита: retry на 403, fallback на кэш, guard от деградации.
 """
 import os, re, json, base64, random, socket, time, subprocess, hashlib
 import urllib3
@@ -44,15 +44,24 @@ CACHE_DIR.mkdir(parents=True, exist_ok=True)
 print("[env]", {n: bool(os.getenv(n)) for n in
       ("H1_API_URL", "HI_API_URL", "H1_API_TOKEN", "HI_API_TOKEN")})
 
-# ---------- Anti-detect пул ----------
-UA = [
+# ---------- Anti-detect пул (Happ приоритет) ----------
+UA_PRIMARY = "Happ/1.0 (v2rayNG)"
+UA_FALLBACK = [
     "Happ/1.0 (v2rayNG)",
+    "Happ/1.0",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
 ]
+
+
+def pick_ua(force_happ=False):
+    if force_happ:
+        return UA_PRIMARY
+    # 85% — Happ, 15% — fallback
+    if random.random() < 0.85:
+        return UA_PRIMARY
+    return random.choice(UA_FALLBACK)
+
 
 ACCEPT_LANG = [
     "ru-RU,ru;q=0.9,en;q=0.8",
@@ -60,7 +69,7 @@ ACCEPT_LANG = [
     "ru,en;q=0.7",
 ]
 
-# ---------- DoH (много резолверов) ----------
+# ---------- DoH ----------
 DOH = [
     "https://cloudflare-dns.com/dns-query",
     "https://dns.google/resolve",
@@ -121,10 +130,8 @@ def panel_mirrors():
         for ip in doh(BOOTSTRAP, "A"):
             if ip not in ms:
                 ms.append(ip)
-        # bootstrap-домен как прямой URL, если в TXT ничего не нашли
         if not ms:
             ms.append(f"https://{BOOTSTRAP}")
-    # Дедупликация
     seen = set()
     uniq = []
     for m in ms:
@@ -156,6 +163,23 @@ def fetch(url, s, headers, tries=4):
             last = e
             time.sleep(random.uniform(1, 2) * (i + 1))
     raise last if last else RuntimeError("fetch failed")
+
+
+def fetch_with_happ_retry(url, s, base_headers, tries=4):
+    """Первая попытка с pick_ua(), при 403 — принудительно Happ/1.0."""
+    h = dict(base_headers)
+    h["User-Agent"] = pick_ua()
+    r = fetch(url, s, h, tries=tries)
+    if r.status_code == 403:
+        h2 = dict(base_headers)
+        h2["User-Agent"] = UA_PRIMARY
+        try:
+            r2 = fetch(url, s, h2, tries=tries)
+            print(f"[retry-happ] {urlsplit(url).hostname}: HTTP {r2.status_code}")
+            return r2
+        except Exception as e:
+            print(f"[retry-happ] {urlsplit(url).hostname}: {e}")
+    return r
 
 
 def cache_put(n, b):
@@ -217,7 +241,6 @@ def is_healthy(old_text, new_text):
 
 
 def extract_clients(data):
-    """Несколько стратегий парсинга /clients."""
     if isinstance(data, list):
         return data
     if isinstance(data, dict):
@@ -225,7 +248,6 @@ def extract_clients(data):
             v = data.get(k)
             if isinstance(v, list):
                 return v
-        # последний шанс — все значения-словари
         vals = [v for v in data.values() if isinstance(v, dict)]
         if vals:
             return vals
@@ -266,7 +288,7 @@ def main():
     s = session()
     hdr = {
         "Authorization": f"Bearer {API_TOKEN}",
-        "User-Agent": random.choice(UA),
+        "User-Agent": UA_PRIMARY,
         "Accept": "application/json, text/plain, */*",
         "Accept-Language": random.choice(ACCEPT_LANG),
         "Cache-Control": "no-cache",
@@ -275,7 +297,7 @@ def main():
     raw_clients = None
     for base in ms:
         try:
-            r = fetch(f"{base}/clients", s, hdr)
+            r = fetch_with_happ_retry(f"{base}/clients", s, hdr)
             if r.status_code == 200 and r.content:
                 raw_clients = r.content
                 cache_put("clients.json", raw_clients)
@@ -295,7 +317,6 @@ def main():
         data = json.loads(raw_clients)
     except Exception as e:
         print(f"[json] {e}")
-        # пробуем кэш как fallback
         cb = cache_get("clients.json")
         if cb:
             try:
@@ -327,7 +348,7 @@ def main():
             _DOH_HOSTS.add(h)
 
         sh = {
-            "User-Agent": random.choice(UA),
+            "User-Agent": pick_ua(),
             "Accept": "*/*",
             "Accept-Language": random.choice(ACCEPT_LANG),
         }
@@ -340,7 +361,7 @@ def main():
                 old_text = None
 
         try:
-            r = fetch(sub, s, sh)
+            r = fetch_with_happ_retry(sub, s, sh)
             text = r.text.strip()
             if text.startswith("aHR0c"):
                 try:
@@ -349,7 +370,7 @@ def main():
                         dh = urlsplit(dec).hostname
                         if dh:
                             _DOH_HOSTS.add(dh)
-                        r = fetch(dec, s, sh)
+                        r = fetch_with_happ_retry(dec, s, sh)
                         text = r.text.strip()
                 except Exception:
                     pass
@@ -370,7 +391,7 @@ def main():
                 ok.append(uuid)
             elif r.status_code == 403:
                 denied.append(uuid)
-                print(f"[403] {uuid} — панель отказала")
+                print(f"[403] {uuid} — панель отказала (Happ retry не помог)")
             else:
                 errored.append(uuid)
                 print(f"[{r.status_code}] {uuid} — last-known-good")
@@ -390,7 +411,7 @@ def main():
 
     save_state(state)
 
-    # Агрегированный файл с фиксированным именем tv1n-vpn.txt
+    # Агрегат с фиксированным именем tv1n-vpn.txt
     if ok:
         parts = []
         for u in ok:
@@ -400,11 +421,8 @@ def main():
         if parts:
             agg = "\n".join(parts) + "\n"
             agg_path = OUT_DIR / OUT_NAME
-            if is_healthy(
-                agg_path.read_text(encoding="utf-8", errors="ignore")
-                if agg_path.exists() else None,
-                agg
-            ):
+            old_agg = agg_path.read_text(encoding="utf-8", errors="ignore") if agg_path.exists() else None
+            if is_healthy(old_agg, agg):
                 write_atomic(agg_path, agg)
                 print(f"[agg] {OUT_NAME}: {len(parts)} подписок, "
                       f"{len([l for l in agg.splitlines() if l.strip()])} строк")
