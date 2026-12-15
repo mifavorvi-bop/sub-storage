@@ -7,21 +7,32 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: sync-subs
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install requests
+
+      - run: pip install 'requests>=2.31,<3'
 
       - uses: actions/cache@v4
         with:
           path: .cache_sync
-          key: sub-cache-${{ github.run_id }}
-          restore-keys: sub-cache-
+          key: sub-cache-v3-${{ github.ref_name }}-${{ hashFiles('sync.py') }}
+          restore-keys: |
+            sub-cache-v3-${{ github.ref_name }}-
+            sub-cache-v3-
 
       - env:
           H1_API_URL: ${{ secrets.H1_API_URL }}
@@ -38,10 +49,23 @@ jobs:
           CF_TOKEN: ${{ secrets.CF_TOKEN }}
           GL_TOKEN: ${{ secrets.GL_TOKEN }}
           GL_REPO: ${{ secrets.GL_REPO }}
+          HI_OUT_NAME: tv1n-vpn.txt
         run: python sync.py
 
       - run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add *.txt
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Update subs" && git push)
+          git config user.name "tv1n-vpn[bot]"
+          git config user.email "tv1n-vpn[bot]@users.noreply.github.com"
+          shopt -s nullglob
+          files=(*.txt)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "нет .txt — пропуск commit"
+            exit 0
+          fi
+          git add -A -- '*.txt'
+          if git diff --cached --quiet; then
+            echo "нет изменений"
+            exit 0
+          fi
+          git commit -m "Update tv1n-vpn subs"
+          git pull --rebase origin main || true
+          git push || (git pull --rebase origin main && git push)
