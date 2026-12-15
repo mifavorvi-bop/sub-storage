@@ -1,7 +1,10 @@
 """
-sync.py — серверная часть. Читает секреты H1_* и HI_* (оба префикса).
+sync.py — серверная часть синхронизации подписок.
+Читает секреты H1_* и HI_* (оба префикса).
+Максимальная защита: fallback на кэш, прямые IP, множественные стратегии парсинга,
+фиксированное имя выходного файла tv1n-vpn.txt.
 """
-import os, re, json, base64, random, socket, time, subprocess
+import os, re, json, base64, random, socket, time, subprocess, hashlib
 import urllib3
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -11,11 +14,14 @@ from urllib3.util.retry import Retry
 
 urllib3.disable_warnings()
 
+
 def _env(*names):
     for n in names:
         v = os.getenv(n)
-        if v: return v
+        if v:
+            return v
     return ""
+
 
 VERIFY_TLS = _env("HI_VERIFY_TLS", "H1_VERIFY_TLS") == "1"
 API_TOKEN  = _env("H1_API_TOKEN", "HI_API_TOKEN")
@@ -29,40 +35,80 @@ GL_TOKEN   = os.getenv("GL_TOKEN") or ""
 GL_REPO    = os.getenv("GL_REPO") or ""
 OUT_DIR    = Path(os.getenv("HI_OUT_DIR", "."))
 CACHE_DIR  = Path(os.getenv("HI_CACHE_DIR", ".cache_sync"))
-OUT_DIR.mkdir(parents=True, exist_ok=True); CACHE_DIR.mkdir(parents=True, exist_ok=True)
+STATE_FILE = CACHE_DIR / "state.json"
+OUT_NAME   = os.getenv("HI_OUT_NAME", "tv1n-vpn.txt")
+
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 print("[env]", {n: bool(os.getenv(n)) for n in
       ("H1_API_URL", "HI_API_URL", "H1_API_TOKEN", "HI_API_TOKEN")})
 
-UA = ["Happ/1.0 (v2rayNG)",
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-      "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36"]
-DOH = ["https://cloudflare-dns.com/dns-query", "https://dns.google/resolve",
-       "https://dns.quad9.net/dns-query"]
+# ---------- Anti-detect пул ----------
+UA = [
+    "Happ/1.0 (v2rayNG)",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+]
 
-_doh_cache, _DOH_HOSTS = {}, set()
+ACCEPT_LANG = [
+    "ru-RU,ru;q=0.9,en;q=0.8",
+    "en-US,en;q=0.9,ru;q=0.8",
+    "ru,en;q=0.7",
+]
+
+# ---------- DoH (много резолверов) ----------
+DOH = [
+    "https://cloudflare-dns.com/dns-query",
+    "https://dns.google/resolve",
+    "https://dns.quad9.net/dns-query",
+    "https://doh.opendns.com/dns-query",
+    "https://dns.adguard-dns.com/dns-query",
+    "https://doh.mullvad.net/dns-query",
+    "https://dns.nextdns.io/dns-query",
+    "https://doh.libredns.gr/dns-query",
+]
+
+_doh_cache = {}
+_DOH_HOSTS = set()
 _orig_gai = socket.getaddrinfo
+
 
 def doh(host, qt="A"):
     c = _doh_cache.get((host, qt))
-    if c and time.time() - c[1] < 600: return c[0]
+    if c and time.time() - c[1] < 600:
+        return c[0]
     want = "1" if qt == "A" else "16"
-    for s in DOH:
+    resolvers = list(DOH)
+    random.shuffle(resolvers)
+    for s in resolvers:
         try:
-            r = requests.get(s, params={"name": host, "type": qt},
-                             headers={"accept": "application/dns-json"}, timeout=6)
-            d = [a.get("data", "") for a in r.json().get("Answer", []) if str(a.get("type")) == want]
+            r = requests.get(
+                s, params={"name": host, "type": qt},
+                headers={"accept": "application/dns-json"}, timeout=6)
+            d = [a.get("data", "") for a in r.json().get("Answer", [])
+                 if str(a.get("type")) == want]
             if d:
-                _doh_cache[(host, qt)] = (d, time.time()); return d
-        except Exception: continue
+                _doh_cache[(host, qt)] = (d, time.time())
+                return d
+        except Exception:
+            continue
     return []
+
 
 def _gai(host, port, *a, **kw):
     if isinstance(host, str) and host in _DOH_HOSTS:
         ips = doh(host)
-        if ips: host = random.choice(ips)
+        if ips:
+            host = random.choice(ips)
     return _orig_gai(host, port, *a, **kw)
+
+
 socket.getaddrinfo = _gai
+
 
 def panel_mirrors():
     ms = [u.strip().rstrip("/") for u in re.split(r"[,\s]+", URLS_RAW) if u.strip()]
@@ -70,118 +116,316 @@ def panel_mirrors():
         for t in doh(BOOTSTRAP, "TXT"):
             for u in re.findall(r"https?://[^\s\"']+", t):
                 u = u.rstrip("/")
-                if u not in ms: ms.append(u)
-    return ms
+                if u not in ms:
+                    ms.append(u)
+        for ip in doh(BOOTSTRAP, "A"):
+            if ip not in ms:
+                ms.append(ip)
+        # bootstrap-домен как прямой URL, если в TXT ничего не нашли
+        if not ms:
+            ms.append(f"https://{BOOTSTRAP}")
+    # Дедупликация
+    seen = set()
+    uniq = []
+    for m in ms:
+        if m not in seen:
+            seen.add(m)
+            uniq.append(m)
+    random.shuffle(uniq)
+    return uniq
+
 
 def session():
     s = requests.Session()
-    r = Retry(total=3, backoff_factor=1.1, status_forcelist=(429, 500, 502, 503, 504), allowed_methods=False)
-    a = HTTPAdapter(max_retries=r, pool_maxsize=10)
-    s.mount("https://", a); s.mount("http://", a); return s
+    r = Retry(
+        total=5, backoff_factor=1.2,
+        status_forcelist=(408, 425, 429, 500, 502, 503, 504),
+        allowed_methods=False, raise_on_status=False)
+    a = HTTPAdapter(max_retries=r, pool_maxsize=12)
+    s.mount("https://", a)
+    s.mount("http://", a)
+    return s
 
-def fetch(url, s, headers):
+
+def fetch(url, s, headers, tries=4):
     last = None
-    for i in range(3):
-        try: return s.get(url, headers=headers, verify=VERIFY_TLS, timeout=(5, 20))
+    for i in range(tries):
+        try:
+            return s.get(url, headers=headers, verify=VERIFY_TLS, timeout=(5, 25))
         except Exception as e:
-            last = e; time.sleep(random.uniform(1, 2) * (i + 1))
-    raise last
+            last = e
+            time.sleep(random.uniform(1, 2) * (i + 1))
+    raise last if last else RuntimeError("fetch failed")
+
 
 def cache_put(n, b):
-    t = CACHE_DIR / (n + ".tmp"); t.write_bytes(b); os.replace(t, CACHE_DIR / n)
+    t = CACHE_DIR / (n + ".tmp")
+    t.write_bytes(b)
+    os.replace(t, CACHE_DIR / n)
+
+
 def cache_get(n):
-    try: return (CACHE_DIR / n).read_bytes()
-    except OSError: return None
+    try:
+        return (CACHE_DIR / n).read_bytes()
+    except OSError:
+        return None
+
+
 def write_atomic(p, text):
-    t = p.with_name(p.name + ".tmp"); t.write_text(text, encoding="utf-8"); os.replace(t, p)
+    t = p.with_name(p.name + ".tmp")
+    t.write_text(text, encoding="utf-8")
+    os.replace(t, p)
+
+
+def sha256(text):
+    return hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()
+
+
+def load_state():
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_state(st):
+    try:
+        write_atomic(STATE_FILE, json.dumps(st, ensure_ascii=False))
+    except Exception as e:
+        print(f"[state] {e}")
+
+
+def is_healthy(old_text, new_text):
+    if not old_text:
+        return True
+    old_lines = [l for l in old_text.splitlines() if l.strip()]
+    new_lines = [l for l in new_text.splitlines() if l.strip()]
+    if not old_lines:
+        return True
+    if not new_lines:
+        return False
+    ratio = len(new_lines) / len(old_lines)
+    if ratio < 0.6:
+        print(f"[guard] усохло: {len(old_lines)} -> {len(new_lines)}")
+        return False
+    old_protos = {l.split("://")[0] for l in old_lines if "://" in l}
+    new_protos = {l.split("://")[0] for l in new_lines if "://" in l}
+    if old_protos and not (old_protos & new_protos):
+        print(f"[guard] протоколы исчезли: {old_protos} -> {new_protos}")
+        return False
+    return True
+
+
+def extract_clients(data):
+    """Несколько стратегий парсинга /clients."""
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for k in ("clients", "data", "items", "results", "users"):
+            v = data.get(k)
+            if isinstance(v, list):
+                return v
+        # последний шанс — все значения-словари
+        vals = [v for v in data.values() if isinstance(v, dict)]
+        if vals:
+            return vals
+        return list(data.values())
+    return []
+
 
 def publish(uuid, data):
     if CF_ACCOUNT and CF_KV and CF_TOKEN:
         try:
-            requests.put(
-                f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT}/storage/kv/namespaces/{CF_KV}/values/{uuid}",
-                headers={"Authorization": f"Bearer {CF_TOKEN}"}, data=data, timeout=20)
-        except Exception as e: print(f"[kv] {uuid}: {e}")
+            r = requests.put(
+                f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT}"
+                f"/storage/kv/namespaces/{CF_KV}/values/{uuid}",
+                headers={"Authorization": f"Bearer {CF_TOKEN}"},
+                data=data, timeout=25)
+            if r.status_code >= 400:
+                print(f"[kv] {uuid}: HTTP {r.status_code}")
+        except Exception as e:
+            print(f"[kv] {uuid}: {e}")
     if GH_REPO:
-        try: requests.post(f"https://purge.jsdelivr.net/gh/{GH_REPO}@main/{uuid}.txt", timeout=15)
-        except Exception as e: print(f"[purge] {uuid}: {e}")
+        try:
+            requests.post(
+                f"https://purge.jsdelivr.net/gh/{GH_REPO}@main/{uuid}.txt",
+                timeout=15)
+        except Exception as e:
+            print(f"[purge] {uuid}: {e}")
+
 
 def main():
     ms = panel_mirrors()
     if not ms:
-        print("H1_API_URL / HI_API_URL не заданы — выход"); return
+        print("H1_API_URL / HI_API_URL не заданы — выход")
+        return
     for m in ms:
-        h = urlsplit(m).hostname
-        if h: _DOH_HOSTS.add(h)
+        h = urlsplit(m).hostname if "://" in m else m
+        if h:
+            _DOH_HOSTS.add(h)
     s = session()
-    hdr = {"Authorization": f"Bearer {API_TOKEN}", "User-Agent": random.choice(UA)}
+    hdr = {
+        "Authorization": f"Bearer {API_TOKEN}",
+        "User-Agent": random.choice(UA),
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": random.choice(ACCEPT_LANG),
+        "Cache-Control": "no-cache",
+    }
 
     raw_clients = None
     for base in ms:
         try:
             r = fetch(f"{base}/clients", s, hdr)
-            if r.status_code == 200:
-                raw_clients = r.content; cache_put("clients.json", raw_clients); break
-        except Exception as e: print(f"[mirror] {base}: {e}")
+            if r.status_code == 200 and r.content:
+                raw_clients = r.content
+                cache_put("clients.json", raw_clients)
+                break
+            else:
+                print(f"[mirror] {base}: HTTP {r.status_code}")
+        except Exception as e:
+            print(f"[mirror] {base}: {e}")
     if raw_clients is None:
         raw_clients = cache_get("clients.json")
-        if raw_clients is None: print("нет зеркал и кэша — выход"); return
+        if raw_clients is None:
+            print("нет зеркал и кэша — выход")
+            return
         print("[cache] список клиентов из кэша")
-    data = json.loads(raw_clients)
-    clients = (data.get("clients") or data.get("data") or data.get("items") or list(data.values())) if isinstance(data, dict) else data
+
+    try:
+        data = json.loads(raw_clients)
+    except Exception as e:
+        print(f"[json] {e}")
+        # пробуем кэш как fallback
+        cb = cache_get("clients.json")
+        if cb:
+            try:
+                data = json.loads(cb)
+            except Exception:
+                print("[json] кэш тоже битый — выход")
+                return
+        else:
+            return
+
+    clients = extract_clients(data)
     print(f"[list] всего клиентов в /clients: {len(clients)}")
 
-    ok, denied, errored, skipped = [], [], [], []
+    state = load_state()
+    ok, denied, errored, skipped, guarded = [], [], [], [], []
+
     for c in clients:
         if not isinstance(c, dict):
-            skipped.append("?"); continue
+            skipped.append("?")
+            continue
         uuid = c.get("uuid") or c.get("id") or c.get("sub_id")
         sub = c.get("sub_url") or c.get("subscription_url") or c.get("link")
         if not uuid or not isinstance(sub, str) or not sub.startswith("http"):
-            skipped.append(str(uuid)); continue
+            skipped.append(str(uuid))
+            continue
         uuid = re.sub(r"[^\w.-]", "_", str(uuid))
         h = urlsplit(sub).hostname
-        if h: _DOH_HOSTS.add(h)
-        sh = {"User-Agent": random.choice(UA)}
+        if h:
+            _DOH_HOSTS.add(h)
+
+        sh = {
+            "User-Agent": random.choice(UA),
+            "Accept": "*/*",
+            "Accept-Language": random.choice(ACCEPT_LANG),
+        }
+        out_path = OUT_DIR / f"{uuid}.txt"
+        old_text = None
+        if out_path.exists():
+            try:
+                old_text = out_path.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                old_text = None
+
         try:
-            r = fetch(sub, s, sh); text = r.text.strip()
+            r = fetch(sub, s, sh)
+            text = r.text.strip()
             if text.startswith("aHR0c"):
-                dec = base64.b64decode(text + "==").decode("utf-8", errors="ignore").strip()
-                if dec.startswith("http"):
-                    dh = urlsplit(dec).hostname
-                    if dh: _DOH_HOSTS.add(dh)
-                    r = fetch(dec, s, sh); text = r.text.strip()
+                try:
+                    dec = base64.b64decode(text + "==").decode("utf-8", errors="ignore").strip()
+                    if dec.startswith("http"):
+                        dh = urlsplit(dec).hostname
+                        if dh:
+                            _DOH_HOSTS.add(dh)
+                        r = fetch(dec, s, sh)
+                        text = r.text.strip()
+                except Exception:
+                    pass
+
             if r.status_code == 200 and text and not text.startswith("<"):
-                write_atomic(OUT_DIR / f"{uuid}.txt", text)
-                cache_put(f"sub_{uuid}.txt", text.encode())
-                publish(uuid, text.encode()); ok.append(uuid)
+                if not is_healthy(old_text, text):
+                    guarded.append(uuid)
+                    print(f"[guard] {uuid} — пропуск перезаписи")
+                    continue
+                write_atomic(out_path, text)
+                cache_put(f"sub_{uuid}.txt", text.encode("utf-8"))
+                state[uuid] = {
+                    "sha256": sha256(text),
+                    "lines": len([l for l in text.splitlines() if l.strip()]),
+                    "ts": int(time.time()),
+                }
+                publish(uuid, text.encode("utf-8"))
+                ok.append(uuid)
             elif r.status_code == 403:
-                denied.append(uuid); print(f"[403] {uuid} — панель отказала (неактивен/права/лимит)")
+                denied.append(uuid)
+                print(f"[403] {uuid} — панель отказала")
             else:
-                errored.append(uuid); print(f"[{r.status_code}] {uuid} — last-known-good")
-                out = OUT_DIR / f"{uuid}.txt"
-                if not out.exists():
+                errored.append(uuid)
+                print(f"[{r.status_code}] {uuid} — last-known-good")
+                if not out_path.exists():
                     cb = cache_get(f"sub_{uuid}.txt")
-                    if cb: write_atomic(out, cb.decode("utf-8", errors="ignore"))
+                    if cb:
+                        write_atomic(out_path, cb.decode("utf-8", errors="ignore"))
         except Exception as e:
-            errored.append(uuid); print(f"[err] {uuid}: {e} — last-known-good")
-            out = OUT_DIR / f"{uuid}.txt"
-            if not out.exists():
+            errored.append(uuid)
+            print(f"[err] {uuid}: {e} — last-known-good")
+            if not out_path.exists():
                 cb = cache_get(f"sub_{uuid}.txt")
-                if cb: write_atomic(out, cb.decode("utf-8", errors="ignore"))
-        time.sleep(random.uniform(0.3, 1.6))
+                if cb:
+                    write_atomic(out_path, cb.decode("utf-8", errors="ignore"))
+
+        time.sleep(random.uniform(0.25, 1.4))
+
+    save_state(state)
+
+    # Агрегированный файл с фиксированным именем tv1n-vpn.txt
+    if ok:
+        parts = []
+        for u in ok:
+            p = OUT_DIR / f"{u}.txt"
+            if p.exists():
+                parts.append(p.read_text(encoding="utf-8", errors="ignore").strip())
+        if parts:
+            agg = "\n".join(parts) + "\n"
+            agg_path = OUT_DIR / OUT_NAME
+            if is_healthy(
+                agg_path.read_text(encoding="utf-8", errors="ignore")
+                if agg_path.exists() else None,
+                agg
+            ):
+                write_atomic(agg_path, agg)
+                print(f"[agg] {OUT_NAME}: {len(parts)} подписок, "
+                      f"{len([l for l in agg.splitlines() if l.strip()])} строк")
+            else:
+                print(f"[agg] {OUT_NAME}: защита сработала — пропуск")
 
     if GL_TOKEN and GL_REPO and ok:
         try:
-            subprocess.run(["git", "push", "--force",
-                            f"https://oauth2:{GL_TOKEN}@gitlab.com/{GL_REPO}.git", "main"],
-                           check=False, timeout=120)
-        except Exception as e: print(f"[gitlab] {e}")
+            subprocess.run(
+                ["git", "push", "--force",
+                 f"https://oauth2:{GL_TOKEN}@gitlab.com/{GL_REPO}.git", "main"],
+                check=False, timeout=120)
+        except Exception as e:
+            print(f"[gitlab] {e}")
 
     print("=" * 50)
     print(f"ИТОГО: всего={len(clients)}  обновлено(200)={len(ok)}  "
-          f"403_панель={len(denied)}  ошибки={len(errored)}  пропущено={len(skipped)}")
+          f"403_панель={len(denied)}  ошибки={len(errored)}  "
+          f"пропущено={len(skipped)}  защита={len(guarded)}")
     print(f"готово: {len(ok)} подписок обновлено и опубликовано")
+
 
 if __name__ == "__main__":
     main()
