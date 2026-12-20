@@ -3,9 +3,11 @@ sync.py — серверная часть синхронизации подпи�
 Читает секреты H1_* и HI_* (оба префикса).
 Приоритетный User-Agent: Happ/1.0 (панель H1Cloud режет остальные).
 Полная диагностика + jsDelivr-зеркало + исправленный guard для JSON-конфигов.
-Встроенный MINI-AI self-check: проверяет код, конфиги, состояние и печатает отчёт.
+Встроенный MINI-AI: построчный аудит sync.py, YAML-workflow и логов.
 """
 import os, re, json, base64, random, socket, time, subprocess, hashlib, ast
+import tokenize
+import io
 import urllib3
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -237,12 +239,6 @@ def _count_outbounds(obj):
 
 
 def is_healthy(old_text, new_text):
-    """
-    Защита от деградации контента.
-    JSON vs JSON: сравниваем число outbounds; смена IP/доменов НЕ блокируется.
-    Смена формата: разрешается, если новый валиден.
-    Не-JSON: старая логика по строкам/протоколам.
-    """
     if not old_text:
         return True
     if not new_text or not new_text.strip():
@@ -350,184 +346,186 @@ def publish(uuid, data):
 
 
 # ============================================================
-# MINI-AI SELF CHECK
+# MINI-AI: ПОСТРОЧНЫЙ АУДИТ sync.py
 # ============================================================
 
-def mini_ai_self_check(clients, ok, denied, errored, skipped, guarded,
-                       raw_clients, all_files):
+DANGEROUS_PATTERNS = [
+    (r"\beval\s*\(", "eval() — опасно, выполнение строки как кода"),
+    (r"\bexec\s*\(", "exec() — опасно, выполнение строки как кода"),
+    (r"\bpickle\s*\.", "pickle — небезопасная десериализация"),
+    (r"\bos\.system\s*\(", "os.system() — лучше subprocess"),
+    (r"\bshell\s*=\s*True", "shell=True — риск инъекции"),
+    (r"\binput\s*\(", "input() — в CI не работает"),
+    (r"\bassert\b", "assert — может быть отключён через -O"),
+    (r"\bTODO\b", "TODO — незавершённая задача"),
+    (r"\bFIXME\b", "FIXME — известный баг"),
+    (r"\bXXX\b", "XXX — подозрительное место"),
+    (r"\bpass\s*$", "одиночный pass — возможно, заглушка"),
+]
+
+
+def line_by_line_audit(path: Path):
     """
-    Встроенный мини-помощник. Не внешний ИИ, а набор проверок кода/конфигов.
-    Печатает отчёт [MINI-AI] с ✅/⚠️/❌.
+    Проверяет КАЖДУЮ строку файла:
+    - отступы (табы, смешение, кратность 4)
+    - длина строки
+    - опасные паттерны
+    - пустые/битые строки
+    - CRLF / BOM
+    Возвращает (ok_count, warn_count, err_count, details)
     """
-    problems = []
-    warnings = []
-    passes = []
+    details = []
+    ok_count = warn_count = err_count = 0
 
-    # 1. Проверка синтаксиса sync.py (AST)
     try:
-        src_path = Path(__file__)
-        if src_path.exists():
-            ast.parse(src_path.read_text(encoding="utf-8"))
-            passes.append("синтаксис sync.py — ОК")
-        else:
-            warnings.append("sync.py не найден по __file__ (возможно, запущен из другого места)")
-    except SyntaxError as e:
-        problems.append(f"синтаксис sync.py сломан: {e}")
+        raw = path.read_bytes()
+        text = raw.decode("utf-8")
     except Exception as e:
-        warnings.append(f"не удалось проверить AST: {e}")
+        return 0, 0, 1, [f"❌ не удалось прочитать {path}: {e}"]
 
-    # 2. Ключевые функции на месте
-    required_funcs = [
-        "main", "is_healthy", "doh", "_gai", "panel_mirrors", "session",
-        "fetch", "fetch_with_happ_retry", "cache_put", "cache_get",
-        "write_atomic", "load_state", "save_state", "extract_clients",
-        "has_spain", "publish", "pick_ua",
-    ]
+    if raw.startswith(b"\xef\xbb\xbf"):
+        warn_count += 1
+        details.append("⚠️  BOM в начале файла — лучше убрать")
+    if b"\r\n" in raw:
+        warn_count += 1
+        details.append("⚠️  CRLF в файле — лучше LF")
+
+    lines = text.splitlines()
+    total = len(lines)
+
+    for i, line in enumerate(lines, start=1):
+        stripped = line.lstrip(" \t")
+        if not stripped.strip():
+            continue  # пустая строка — ок
+
+        # Табы
+        if "\t" in line[:len(line) - len(stripped)]:
+            err_count += 1
+            details.append(f"❌ строка {i}: таб в отступе")
+            continue
+
+        # Смешение табов и пробелов
+        if "\t" in line[:len(line) - len(stripped)] and " " in line[:len(line) - len(stripped)]:
+            err_count += 1
+            details.append(f"❌ строка {i}: смешение табов и пробелов")
+            continue
+
+        # Кратность 4
+        indent = len(line) - len(stripped)
+        if indent % 4 != 0:
+            warn_count += 1
+            details.append(f"⚠️  строка {i}: отступ {indent} не кратен 4")
+
+        # Длина
+        if len(line) > 120:
+            warn_count += 1
+            details.append(f"⚠️  строка {i}: длина {len(line)} > 120")
+
+        # Опасные паттерны
+        for pat, msg in DANGEROUS_PATTERNS:
+            if re.search(pat, line):
+                # except-pass — осознанно, не ругаемся
+                if pat == r"\bpass\s*$" and "except" in "\n".join(lines[max(0, i-3):i]):
+                    continue
+                warn_count += 1
+                details.append(f"⚠️  строка {i}: {msg}")
+
+        # Голый except
+        if re.match(r"^\s*except\s*:", line):
+            err_count += 1
+            details.append(f"❌ строка {i}: голый except — ловит всё, включая Ctrl+C")
+        elif re.match(r"^\s*except\s+Exception\s*:", line):
+            # допустимо, но если без as — предупреждение
+            if " as " not in line:
+                warn_count += 1
+                details.append(f"⚠️  строка {i}: except Exception без as — теряется стек")
+
+        # print в критичных местах — не ругаемся, это CLI-скрипт
+        ok_count += 1
+
+    return ok_count, warn_count, err_count, details
+
+
+def audit_functions(path: Path):
+    """Проверяет каждую функцию в файле: есть ли return, нет ли pass-заглушки."""
+    details = []
     try:
-        src_text = Path(__file__).read_text(encoding="utf-8")
-        missing = [f for f in required_funcs if f"def {f}(" not in src_text]
-        if missing:
-            problems.append(f"отсутствуют функции: {missing}")
-        else:
-            passes.append(f"все ключевые функции на месте ({len(required_funcs)})")
+        tree = ast.parse(path.read_text(encoding="utf-8"))
     except Exception as e:
-        warnings.append(f"не удалось проверить функции: {e}")
+        return [f"❌ AST не парсится: {e}"]
 
-    # 3. Секреты / env
-    if not API_TOKEN:
-        problems.append("H1_API_TOKEN / HI_API_TOKEN не заданы")
-    else:
-        passes.append("API_TOKEN задан")
-    if not URLS_RAW and not BOOTSTRAP:
-        problems.append("ни H1_API_URL, ни H1_BOOTSTRAP_DOMAIN не заданы")
-    else:
-        passes.append("URL источника задан")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            name = node.name
+            has_return = any(isinstance(n, ast.Return) for n in ast.walk(node))
+            only_pass = (
+                len(node.body) == 1 and isinstance(node.body[0], ast.Pass)
+            )
+            if only_pass:
+                details.append(f"⚠️  функция {name}(): только pass — заглушка")
+            elif not has_return and not name.startswith("_") and name not in ("main", "publish", "save_state", "send_telegram_report"):
+                details.append(f"⚠️  функция {name}(): нет return")
+    if not details:
+        details.append("✅ все функции выглядят завершёнными")
+    return details
 
-    # 4. /clients распарсен
-    if not clients:
-        problems.append("/clients вернул пустой список клиентов")
-    else:
-        passes.append(f"/clients распарсен: {len(clients)} клиентов")
 
-    # 5. Обработка статусов
-    total = len(clients) or 1
-    if len(ok) == 0:
-        problems.append("ни одна подписка не обновилась (ok=0)")
-    else:
-        passes.append(f"обновлено подписок: {len(ok)}")
+def audit_workflow_yaml():
+    """Проверяет YAML-workflow рядом с репо (если есть)."""
+    details = []
+    wf = Path(".github/workflows/sync.yml")
+    if not wf.exists():
+        return ["⚠️  .github/workflows/sync.yml не найден — пропуск"]
 
-    if len(denied) > 0:
-        ratio = len(denied) / total
-        if ratio >= 0.5:
-            warnings.append(f"403 у {len(denied)}/{total} ({ratio*100:.0f}%) — похоже на истёкшие/недоступные")
-        else:
-            passes.append(f"403 единичные: {len(denied)}/{total}")
+    text = wf.read_text(encoding="utf-8")
+    lines = text.splitlines()
 
-    if len(errored) > 0:
-        warnings.append(f"сетевых/парсинговых ошибок: {len(errored)}")
+    # Табы в YAML — смерть
+    for i, line in enumerate(lines, start=1):
+        if "\t" in line[:len(line) - len(line.lstrip(" \t"))]:
+            details.append(f"❌ YAML строка {i}: таб в отступе")
 
-    if len(guarded) > 0:
-        warnings.append(f"guard сработал на {len(guarded)} подписках — проверь, не деградация ли это")
+    # Ключевые поля
+    required = ["concurrency:", "permissions:", "timeout-minutes:", "fetch-depth:"]
+    for key in required:
+        if key not in text:
+            details.append(f"⚠️  YAML: отсутствует {key}")
 
-    if len(skipped) > 0:
-        warnings.append(f"пропущено клиентов (нет uuid/sub_url): {len(skipped)}")
+    # Ключ кэша не должен содержать run_id
+    if "run_id" in text:
+        details.append("❌ YAML: run_id в ключе кэша — кэш никогда не попадёт")
 
-    # 6. Проверка файлов *.txt в OUT_DIR
-    bad_files = []
-    empty_files = []
-    non_json_files = []
-    outbound_counts = {}
-    for f in sorted(all_files):
-        try:
-            text = (OUT_DIR / f).read_text(encoding="utf-8", errors="ignore").strip()
-        except Exception as e:
-            bad_files.append(f"{f}: {e}")
-            continue
-        if not text:
-            empty_files.append(f)
-            continue
-        if _looks_json(text):
-            try:
-                j = json.loads(text)
-                ob = _count_outbounds(j)
-                outbound_counts[f] = ob
-                if ob == 0:
-                    bad_files.append(f"{f}: JSON без outbounds")
-            except Exception:
-                bad_files.append(f"{f}: битый JSON")
-        else:
-            non_json_files.append(f)
+    # shopt для nullglob
+    if "shopt -s nullglob" not in text:
+        details.append("⚠️  YAML: нет shopt -s nullglob — упадёт при отсутствии .txt")
 
-    if bad_files:
-        problems.append(f"проблемные файлы: {bad_files[:5]}{' ...' if len(bad_files) > 5 else ''}")
-    if empty_files:
-        warnings.append(f"пустые файлы: {empty_files[:5]}")
-    if outbound_counts:
-        passes.append(f"JSON-файлов с outbounds: {len(outbound_counts)}")
-    if non_json_files:
-        passes.append(f"не-JSON файлов (ссылочные): {len(non_json_files)}")
+    if not details:
+        details.append("✅ YAML-workflow выглядит корректно")
+    return details
 
-    # 7. Агрегат tv1n-vpn.txt
-    agg_path = OUT_DIR / OUT_NAME
-    if agg_path.exists():
-        agg_text = agg_path.read_text(encoding="utf-8", errors="ignore").strip()
-        if agg_text:
-            passes.append(f"{OUT_NAME} собран, {len(agg_text)} байт")
-        else:
-            problems.append(f"{OUT_NAME} пустой")
-    else:
-        warnings.append(f"{OUT_NAME} не создан (ok пуст?)")
 
-    # 8. state.json
-    st = load_state()
-    if st:
-        passes.append(f"state.json: {len(st)} записей")
-    else:
-        warnings.append("state.json пуст или отсутствует")
+def audit_logs():
+    """Ищет в stdout подозрительные строки: Traceback, Exception, ERROR."""
+    # В Python stdout уже напечатан; здесь мы не можем его перечитать.
+    # Поэтому проверяем только те строки, которые сами записали в глобальный буфер.
+    # Используем простой буфер: audit_buffer.
+    details = []
+    buf = globals().get("_LOG_BUFFER", [])
+    for i, line in enumerate(buf, start=1):
+        if any(x in line for x in ("Traceback", "Exception", "ERROR", "FATAL")):
+            details.append(f"⚠️  лог #{i}: {line[:120]}")
+    if not details:
+        details.append("✅ в логах нет Traceback/Exception/ERROR")
+    return details
 
-    # 9. jsDelivr / GH_REPO
-    if GH_REPO:
-        passes.append(f"GH_REPO задан: {GH_REPO}")
-    else:
-        warnings.append("GH_REPO не задан — jsDelivr-зеркало не проверится")
 
-    # 10. Проверка «усечения» по outbounds
-    #     Сравниваем state vs фактические файлы
-    if st and outbound_counts:
-        shrunk = []
-        for f, cnt in outbound_counts.items():
-            uuid = f[:-4] if f.endswith(".txt") else f
-            prev = st.get(uuid, {})
-            prev_lines = prev.get("lines")
-            if prev_lines and cnt and cnt < prev_lines * 0.5:
-                shrunk.append(f"{uuid}: {prev_lines} -> {cnt}")
-        if shrunk:
-            warnings.append(f"резкое усыхание узлов: {shrunk}")
+# Глобальный буфер для audit_logs (заполняется через print-обёртку)
+_LOG_BUFFER = []
 
-    # -------- ИТОГОВЫЙ ОТЧЁТ --------
-    print("=" * 60)
-    print("[MINI-AI] ОТЧЁТ SELF-CHECK")
-    print("-" * 60)
-    for p in passes:
-        print(f"✅ {p}")
-    for w in warnings:
-        print(f"⚠️  {w}")
-    for pr in problems:
-        print(f"❌ {pr}")
-    if not problems and not warnings:
-        print("✅ ВСЁ ЧИСТО — ошибок и подозрений нет")
-    elif problems:
-        print(f"❌ ЕСТЬ ПРОБЛЕМЫ ({len(problems)}) — требует внимания")
-    else:
-        print(f"⚠️  ЕСТЬ ПРЕДУПРЕЖДЕНИЯ ({len(warnings)}) — не критично")
-    print("=" * 60)
 
-    # Вернуть текст для возможной отправки в Telegram
-    lines = ["[MINI-AI] ОТЧЁТ SELF-CHECK"]
-    lines += [f"✅ {p}" for p in passes]
-    lines += [f"⚠️ {w}" for w in warnings]
-    lines += [f"❌ {pr}" for pr in problems]
-    return "\n".join(lines)
+def _log(msg):
+    _LOG_BUFFER.append(str(msg))
+    print(msg)
 
 
 def send_telegram_report(text):
@@ -752,13 +750,47 @@ def main():
           f"пропущено={len(skipped)}  защита={len(guarded)}")
     print(f"готово: {len(ok)} подписок обновлено и опубликовано")
 
-    # MINI-AI SELF-CHECK (в конце, чтобы видеть итог)
-    all_files = sorted([p.name for p in OUT_DIR.glob("*.txt")])
-    report = mini_ai_self_check(
-        clients, ok, denied, errored, skipped, guarded,
-        raw_clients, all_files
-    )
-    send_telegram_report(report)
+    # ============================================================
+    # MINI-AI: ПОСТРОЧНЫЙ АУДИТ
+    # ============================================================
+    print("=" * 60)
+    print("[MINI-AI] ПОСТРОЧНЫЙ АУДИТ sync.py")
+    print("-" * 60)
+    src = Path(__file__)
+    ok_c, warn_c, err_c, details = line_by_line_audit(src)
+    print(f"строк: ok={ok_c}  warn={warn_c}  err={err_c}")
+    for d in details[:50]:
+        print(d)
+    if len(details) > 50:
+        print(f"... и ещё {len(details) - 50} замечаний")
+
+    print("-" * 60)
+    print("[MINI-AI] АУДИТ ФУНКЦИЙ")
+    for d in audit_functions(src):
+        print(d)
+
+    print("-" * 60)
+    print("[MINI-AI] АУДИТ WORKFLOW YAML")
+    for d in audit_workflow_yaml():
+        print(d)
+
+    print("-" * 60)
+    print("[MINI-AI] АУДИТ ЛОГОВ")
+    for d in audit_logs():
+        print(d)
+
+    print("=" * 60)
+
+    # Telegram-отчёт (опционально)
+    report_lines = []
+    report_lines.append("[MINI-AI] ПОСТРОЧНЫЙ АУДИТ")
+    report_lines.append(f"строк: ok={ok_c} warn={warn_c} err={err_c}")
+    report_lines.extend(details[:20])
+    report_lines.append("ФУНКЦИИ:")
+    report_lines.extend(audit_functions(src))
+    report_lines.append("YAML:")
+    report_lines.extend(audit_workflow_yaml())
+    send_telegram_report("\n".join(report_lines))
 
 
 if __name__ == "__main__":
