@@ -2,7 +2,7 @@
 sync.py — серверная часть синхронизации подписок.
 Читает секреты H1_* и HI_* (оба префикса).
 Приоритетный User-Agent: Happ/1.0 (панель H1Cloud режет остальные).
-Максимальная защита: retry на 403, fallback на кэш, guard от деградации.
+Полная диагностика + jsDelivr-зеркало для подписок.
 """
 import os, re, json, base64, random, socket, time, subprocess, hashlib
 import urllib3
@@ -42,9 +42,10 @@ OUT_DIR.mkdir(parents=True, exist_ok=True)
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 print("[env]", {n: bool(os.getenv(n)) for n in
-      ("H1_API_URL", "HI_API_URL", "H1_API_TOKEN", "HI_API_TOKEN")})
+      ("H1_API_URL", "HI_API_URL", "H1_API_TOKEN", "HI_API_TOKEN",
+       "H1_API_URLS", "HI_API_URLS", "H1_BOOTSTRAP_DOMAIN", "HI_BOOTSTRAP_DOMAIN",
+       "CF_ACCOUNT", "CF_KV", "CF_TOKEN", "GL_TOKEN", "GL_REPO")})
 
-# ---------- Anti-detect пул (Happ приоритет) ----------
 UA_PRIMARY = "Happ/1.0 (v2rayNG)"
 UA_FALLBACK = [
     "Happ/1.0 (v2rayNG)",
@@ -57,7 +58,6 @@ UA_FALLBACK = [
 def pick_ua(force_happ=False):
     if force_happ:
         return UA_PRIMARY
-    # 85% — Happ, 15% — fallback
     if random.random() < 0.85:
         return UA_PRIMARY
     return random.choice(UA_FALLBACK)
@@ -69,7 +69,6 @@ ACCEPT_LANG = [
     "ru,en;q=0.7",
 ]
 
-# ---------- DoH ----------
 DOH = [
     "https://cloudflare-dns.com/dns-query",
     "https://dns.google/resolve",
@@ -166,7 +165,6 @@ def fetch(url, s, headers, tries=4):
 
 
 def fetch_with_happ_retry(url, s, base_headers, tries=4):
-    """Первая попытка с pick_ua(), при 403 — принудительно Happ/1.0."""
     h = dict(base_headers)
     h["User-Agent"] = pick_ua()
     r = fetch(url, s, h, tries=tries)
@@ -255,6 +253,10 @@ def extract_clients(data):
     return []
 
 
+def has_spain(text):
+    return bool(re.search(r"(?i)spain|испани|es\d|es-|\bES\b", text))
+
+
 def publish(uuid, data):
     if CF_ACCOUNT and CF_KV and CF_TOKEN:
         try:
@@ -330,6 +332,17 @@ def main():
     clients = extract_clients(data)
     print(f"[list] всего клиентов в /clients: {len(clients)}")
 
+    # Полная диагностика списка клиентов
+    for i, c in enumerate(clients):
+        if isinstance(c, dict):
+            u = c.get("uuid") or c.get("id") or c.get("sub_id")
+            su = c.get("sub_url") or c.get("subscription_url") or c.get("link")
+            st = c.get("status")
+            ex = c.get("expires") or c.get("expire") or c.get("expiry")
+            print(f"[diag-list {i}] uuid={u} status={st} expires={ex} sub={su}")
+        else:
+            print(f"[diag-list {i}] non-dict: {type(c).__name__}")
+
     state = load_state()
     ok, denied, errored, skipped, guarded = [], [], [], [], []
 
@@ -341,6 +354,7 @@ def main():
         sub = c.get("sub_url") or c.get("subscription_url") or c.get("link")
         if not uuid or not isinstance(sub, str) or not sub.startswith("http"):
             skipped.append(str(uuid))
+            print(f"[skip] uuid={uuid} sub={sub!r} — нет валидного sub_url")
             continue
         uuid = re.sub(r"[^\w.-]", "_", str(uuid))
         h = urlsplit(sub).hostname
@@ -360,9 +374,18 @@ def main():
             except Exception:
                 old_text = None
 
+        print(f"[diag] === {uuid} ===")
+        print(f"[diag] sub_url={sub}")
+        if old_text is not None:
+            print(f"[diag] old: len={len(old_text)} lines={len([l for l in old_text.splitlines() if l.strip()])} has_spain={has_spain(old_text)}")
+        else:
+            print("[diag] old: файла нет")
+
         try:
             r = fetch_with_happ_retry(sub, s, sh)
             text = r.text.strip()
+            print(f"[diag] fetch: status={r.status_code} len={len(text)} has_spain={has_spain(text)}")
+
             if text.startswith("aHR0c"):
                 try:
                     dec = base64.b64decode(text + "==").decode("utf-8", errors="ignore").strip()
@@ -370,10 +393,12 @@ def main():
                         dh = urlsplit(dec).hostname
                         if dh:
                             _DOH_HOSTS.add(dh)
+                        print(f"[diag] base64 -> {dec}")
                         r = fetch_with_happ_retry(dec, s, sh)
                         text = r.text.strip()
-                except Exception:
-                    pass
+                        print(f"[diag] base64 fetch: status={r.status_code} len={len(text)} has_spain={has_spain(text)}")
+                except Exception as e:
+                    print(f"[diag] base64 err: {e}")
 
             if r.status_code == 200 and text and not text.startswith("<"):
                 if not is_healthy(old_text, text):
@@ -386,12 +411,14 @@ def main():
                     "sha256": sha256(text),
                     "lines": len([l for l in text.splitlines() if l.strip()]),
                     "ts": int(time.time()),
+                    "has_spain": has_spain(text),
                 }
                 publish(uuid, text.encode("utf-8"))
                 ok.append(uuid)
+                print(f"[ok] {uuid} записан, lines={state[uuid]['lines']} has_spain={state[uuid]['has_spain']}")
             elif r.status_code == 403:
                 denied.append(uuid)
-                print(f"[403] {uuid} — панель отказала (Happ retry не помог)")
+                print(f"[403] {uuid} — панель отказала")
             else:
                 errored.append(uuid)
                 print(f"[{r.status_code}] {uuid} — last-known-good")
@@ -399,6 +426,7 @@ def main():
                     cb = cache_get(f"sub_{uuid}.txt")
                     if cb:
                         write_atomic(out_path, cb.decode("utf-8", errors="ignore"))
+                        print(f"[last-known] {uuid} восстановлен из кэша")
         except Exception as e:
             errored.append(uuid)
             print(f"[err] {uuid}: {e} — last-known-good")
@@ -406,12 +434,12 @@ def main():
                 cb = cache_get(f"sub_{uuid}.txt")
                 if cb:
                     write_atomic(out_path, cb.decode("utf-8", errors="ignore"))
+                    print(f"[last-known] {uuid} восстановлен из кэша")
 
         time.sleep(random.uniform(0.25, 1.4))
 
     save_state(state)
 
-    # Агрегат с фиксированным именем tv1n-vpn.txt
     if ok:
         parts = []
         for u in ok:
@@ -425,9 +453,26 @@ def main():
             if is_healthy(old_agg, agg):
                 write_atomic(agg_path, agg)
                 print(f"[agg] {OUT_NAME}: {len(parts)} подписок, "
-                      f"{len([l for l in agg.splitlines() if l.strip()])} строк")
+                      f"{len([l for l in agg.splitlines() if l.strip()])} строк, "
+                      f"has_spain={has_spain(agg)}")
             else:
                 print(f"[agg] {OUT_NAME}: защита сработала — пропуск")
+    else:
+        print("[agg] нечего агрегировать (ok пуст)")
+
+    # jsDelivr-зеркало: пробуем отдать через CDN как резервный канал
+    if GH_REPO:
+        try:
+            base_jsd = f"https://cdn.jsdelivr.net/gh/{GH_REPO}@main/"
+            print(f"[mirror-jsdelivr] base={base_jsd}")
+            for u in ok:
+                try:
+                    rj = requests.get(f"{base_jsd}{u}.txt", timeout=10)
+                    print(f"[mirror-jsdelivr] {u}: HTTP {rj.status_code} len={len(rj.text)}")
+                except Exception as e:
+                    print(f"[mirror-jsdelivr] {u}: {e}")
+        except Exception as e:
+            print(f"[mirror-jsdelivr] {e}")
 
     if GL_TOKEN and GL_REPO and ok:
         try:
