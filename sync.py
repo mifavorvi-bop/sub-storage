@@ -3,8 +3,9 @@ sync.py — серверная часть синхронизации подпи�
 Читает секреты H1_* и HI_* (оба префикса).
 Приоритетный User-Agent: Happ/1.0 (панель H1Cloud режет остальные).
 Полная диагностика + jsDelivr-зеркало + исправленный guard для JSON-конфигов.
+Встроенный MINI-AI self-check: проверяет код, конфиги, состояние и печатает отчёт.
 """
-import os, re, json, base64, random, socket, time, subprocess, hashlib
+import os, re, json, base64, random, socket, time, subprocess, hashlib, ast
 import urllib3
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -33,6 +34,8 @@ CF_KV      = os.getenv("CF_KV") or ""
 CF_TOKEN   = os.getenv("CF_TOKEN") or ""
 GL_TOKEN   = os.getenv("GL_TOKEN") or ""
 GL_REPO    = os.getenv("GL_REPO") or ""
+TG_TOKEN   = os.getenv("TG_TOKEN") or ""
+TG_CHAT    = os.getenv("TG_CHAT") or ""
 OUT_DIR    = Path(os.getenv("HI_OUT_DIR", "."))
 CACHE_DIR  = Path(os.getenv("HI_CACHE_DIR", ".cache_sync"))
 STATE_FILE = CACHE_DIR / "state.json"
@@ -44,7 +47,8 @@ CACHE_DIR.mkdir(parents=True, exist_ok=True)
 print("[env]", {n: bool(os.getenv(n)) for n in
       ("H1_API_URL", "HI_API_URL", "H1_API_TOKEN", "HI_API_TOKEN",
        "H1_API_URLS", "HI_API_URLS", "H1_BOOTSTRAP_DOMAIN", "HI_BOOTSTRAP_DOMAIN",
-       "CF_ACCOUNT", "CF_KV", "CF_TOKEN", "GL_TOKEN", "GL_REPO")})
+       "CF_ACCOUNT", "CF_KV", "CF_TOKEN", "GL_TOKEN", "GL_REPO",
+       "TG_TOKEN", "TG_CHAT")})
 
 UA_PRIMARY = "Happ/1.0 (v2rayNG)"
 UA_FALLBACK = [
@@ -235,9 +239,9 @@ def _count_outbounds(obj):
 def is_healthy(old_text, new_text):
     """
     Защита от деградации контента.
-    - JSON vs JSON: сравниваем число outbounds; смена IP/доменов НЕ блокируется.
-    - Не-JSON vs JSON или наоборот: смена формата разрешается, если новый валиден.
-    - Не-JSON vs не-JSON: старая логика по числу строк и протоколам.
+    JSON vs JSON: сравниваем число outbounds; смена IP/доменов НЕ блокируется.
+    Смена формата: разрешается, если новый валиден.
+    Не-JSON: старая логика по строкам/протоколам.
     """
     if not old_text:
         return True
@@ -247,7 +251,6 @@ def is_healthy(old_text, new_text):
     old_is_json = _looks_json(old_text)
     new_is_json = _looks_json(new_text)
 
-    # --- JSON vs JSON ---
     if old_is_json and new_is_json:
         try:
             old_j = json.loads(old_text)
@@ -268,7 +271,6 @@ def is_healthy(old_text, new_text):
             return False
         return True
 
-    # --- Смена формата ---
     if old_is_json != new_is_json:
         if new_is_json:
             try:
@@ -289,7 +291,6 @@ def is_healthy(old_text, new_text):
                 return True
             return False
 
-    # --- Не-JSON vs не-JSON ---
     old_lines = [l for l in old_text.splitlines() if l.strip()]
     new_lines = [l for l in new_text.splitlines() if l.strip()]
     if not old_lines:
@@ -348,6 +349,200 @@ def publish(uuid, data):
             print(f"[purge] {uuid}: {e}")
 
 
+# ============================================================
+# MINI-AI SELF CHECK
+# ============================================================
+
+def mini_ai_self_check(clients, ok, denied, errored, skipped, guarded,
+                       raw_clients, all_files):
+    """
+    Встроенный мини-помощник. Не внешний ИИ, а набор проверок кода/конфигов.
+    Печатает отчёт [MINI-AI] с ✅/⚠️/❌.
+    """
+    problems = []
+    warnings = []
+    passes = []
+
+    # 1. Проверка синтаксиса sync.py (AST)
+    try:
+        src_path = Path(__file__)
+        if src_path.exists():
+            ast.parse(src_path.read_text(encoding="utf-8"))
+            passes.append("синтаксис sync.py — ОК")
+        else:
+            warnings.append("sync.py не найден по __file__ (возможно, запущен из другого места)")
+    except SyntaxError as e:
+        problems.append(f"синтаксис sync.py сломан: {e}")
+    except Exception as e:
+        warnings.append(f"не удалось проверить AST: {e}")
+
+    # 2. Ключевые функции на месте
+    required_funcs = [
+        "main", "is_healthy", "doh", "_gai", "panel_mirrors", "session",
+        "fetch", "fetch_with_happ_retry", "cache_put", "cache_get",
+        "write_atomic", "load_state", "save_state", "extract_clients",
+        "has_spain", "publish", "pick_ua",
+    ]
+    try:
+        src_text = Path(__file__).read_text(encoding="utf-8")
+        missing = [f for f in required_funcs if f"def {f}(" not in src_text]
+        if missing:
+            problems.append(f"отсутствуют функции: {missing}")
+        else:
+            passes.append(f"все ключевые функции на месте ({len(required_funcs)})")
+    except Exception as e:
+        warnings.append(f"не удалось проверить функции: {e}")
+
+    # 3. Секреты / env
+    if not API_TOKEN:
+        problems.append("H1_API_TOKEN / HI_API_TOKEN не заданы")
+    else:
+        passes.append("API_TOKEN задан")
+    if not URLS_RAW and not BOOTSTRAP:
+        problems.append("ни H1_API_URL, ни H1_BOOTSTRAP_DOMAIN не заданы")
+    else:
+        passes.append("URL источника задан")
+
+    # 4. /clients распарсен
+    if not clients:
+        problems.append("/clients вернул пустой список клиентов")
+    else:
+        passes.append(f"/clients распарсен: {len(clients)} клиентов")
+
+    # 5. Обработка статусов
+    total = len(clients) or 1
+    if len(ok) == 0:
+        problems.append("ни одна подписка не обновилась (ok=0)")
+    else:
+        passes.append(f"обновлено подписок: {len(ok)}")
+
+    if len(denied) > 0:
+        ratio = len(denied) / total
+        if ratio >= 0.5:
+            warnings.append(f"403 у {len(denied)}/{total} ({ratio*100:.0f}%) — похоже на истёкшие/недоступные")
+        else:
+            passes.append(f"403 единичные: {len(denied)}/{total}")
+
+    if len(errored) > 0:
+        warnings.append(f"сетевых/парсинговых ошибок: {len(errored)}")
+
+    if len(guarded) > 0:
+        warnings.append(f"guard сработал на {len(guarded)} подписках — проверь, не деградация ли это")
+
+    if len(skipped) > 0:
+        warnings.append(f"пропущено клиентов (нет uuid/sub_url): {len(skipped)}")
+
+    # 6. Проверка файлов *.txt в OUT_DIR
+    bad_files = []
+    empty_files = []
+    non_json_files = []
+    outbound_counts = {}
+    for f in sorted(all_files):
+        try:
+            text = (OUT_DIR / f).read_text(encoding="utf-8", errors="ignore").strip()
+        except Exception as e:
+            bad_files.append(f"{f}: {e}")
+            continue
+        if not text:
+            empty_files.append(f)
+            continue
+        if _looks_json(text):
+            try:
+                j = json.loads(text)
+                ob = _count_outbounds(j)
+                outbound_counts[f] = ob
+                if ob == 0:
+                    bad_files.append(f"{f}: JSON без outbounds")
+            except Exception:
+                bad_files.append(f"{f}: битый JSON")
+        else:
+            non_json_files.append(f)
+
+    if bad_files:
+        problems.append(f"проблемные файлы: {bad_files[:5]}{' ...' if len(bad_files) > 5 else ''}")
+    if empty_files:
+        warnings.append(f"пустые файлы: {empty_files[:5]}")
+    if outbound_counts:
+        passes.append(f"JSON-файлов с outbounds: {len(outbound_counts)}")
+    if non_json_files:
+        passes.append(f"не-JSON файлов (ссылочные): {len(non_json_files)}")
+
+    # 7. Агрегат tv1n-vpn.txt
+    agg_path = OUT_DIR / OUT_NAME
+    if agg_path.exists():
+        agg_text = agg_path.read_text(encoding="utf-8", errors="ignore").strip()
+        if agg_text:
+            passes.append(f"{OUT_NAME} собран, {len(agg_text)} байт")
+        else:
+            problems.append(f"{OUT_NAME} пустой")
+    else:
+        warnings.append(f"{OUT_NAME} не создан (ok пуст?)")
+
+    # 8. state.json
+    st = load_state()
+    if st:
+        passes.append(f"state.json: {len(st)} записей")
+    else:
+        warnings.append("state.json пуст или отсутствует")
+
+    # 9. jsDelivr / GH_REPO
+    if GH_REPO:
+        passes.append(f"GH_REPO задан: {GH_REPO}")
+    else:
+        warnings.append("GH_REPO не задан — jsDelivr-зеркало не проверится")
+
+    # 10. Проверка «усечения» по outbounds
+    #     Сравниваем state vs фактические файлы
+    if st and outbound_counts:
+        shrunk = []
+        for f, cnt in outbound_counts.items():
+            uuid = f[:-4] if f.endswith(".txt") else f
+            prev = st.get(uuid, {})
+            prev_lines = prev.get("lines")
+            if prev_lines and cnt and cnt < prev_lines * 0.5:
+                shrunk.append(f"{uuid}: {prev_lines} -> {cnt}")
+        if shrunk:
+            warnings.append(f"резкое усыхание узлов: {shrunk}")
+
+    # -------- ИТОГОВЫЙ ОТЧЁТ --------
+    print("=" * 60)
+    print("[MINI-AI] ОТЧЁТ SELF-CHECK")
+    print("-" * 60)
+    for p in passes:
+        print(f"✅ {p}")
+    for w in warnings:
+        print(f"⚠️  {w}")
+    for pr in problems:
+        print(f"❌ {pr}")
+    if not problems and not warnings:
+        print("✅ ВСЁ ЧИСТО — ошибок и подозрений нет")
+    elif problems:
+        print(f"❌ ЕСТЬ ПРОБЛЕМЫ ({len(problems)}) — требует внимания")
+    else:
+        print(f"⚠️  ЕСТЬ ПРЕДУПРЕЖДЕНИЯ ({len(warnings)}) — не критично")
+    print("=" * 60)
+
+    # Вернуть текст для возможной отправки в Telegram
+    lines = ["[MINI-AI] ОТЧЁТ SELF-CHECK"]
+    lines += [f"✅ {p}" for p in passes]
+    lines += [f"⚠️ {w}" for w in warnings]
+    lines += [f"❌ {pr}" for pr in problems]
+    return "\n".join(lines)
+
+
+def send_telegram_report(text):
+    if not TG_TOKEN or not TG_CHAT:
+        return
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+            json={"chat_id": TG_CHAT, "text": text[:4000]},
+            timeout=15)
+        print("[telegram] отчёт отправлен")
+    except Exception as e:
+        print(f"[telegram] ошибка: {e}")
+
+
 def main():
     ms = panel_mirrors()
     if not ms:
@@ -402,7 +597,6 @@ def main():
     clients = extract_clients(data)
     print(f"[list] всего клиентов в /clients: {len(clients)}")
 
-    # Диагностика списка клиентов
     for i, c in enumerate(clients):
         if isinstance(c, dict):
             u = c.get("uuid") or c.get("id") or c.get("sub_id")
@@ -510,7 +704,6 @@ def main():
 
     save_state(state)
 
-    # Агрегат tv1n-vpn.txt
     if ok:
         parts = []
         for u in ok:
@@ -531,7 +724,6 @@ def main():
     else:
         print("[agg] нечего агрегировать (ok пуст)")
 
-    # jsDelivr-зеркало (резервный канал)
     if GH_REPO:
         try:
             base_jsd = f"https://cdn.jsdelivr.net/gh/{GH_REPO}@main/"
@@ -559,6 +751,14 @@ def main():
           f"403_панель={len(denied)}  ошибки={len(errored)}  "
           f"пропущено={len(skipped)}  защита={len(guarded)}")
     print(f"готово: {len(ok)} подписок обновлено и опубликовано")
+
+    # MINI-AI SELF-CHECK (в конце, чтобы видеть итог)
+    all_files = sorted([p.name for p in OUT_DIR.glob("*.txt")])
+    report = mini_ai_self_check(
+        clients, ok, denied, errored, skipped, guarded,
+        raw_clients, all_files
+    )
+    send_telegram_report(report)
 
 
 if __name__ == "__main__":
