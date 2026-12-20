@@ -2,7 +2,7 @@
 sync.py — серверная часть синхронизации подписок.
 Читает секреты H1_* и HI_* (оба префикса).
 Приоритетный User-Agent: Happ/1.0 (панель H1Cloud режет остальные).
-Полная диагностика + jsDelivr-зеркало для подписок.
+Полная диагностика + jsDelivr-зеркало + исправленный guard для JSON-конфигов.
 """
 import os, re, json, base64, random, socket, time, subprocess, hashlib
 import urllib3
@@ -217,9 +217,79 @@ def save_state(st):
         print(f"[state] {e}")
 
 
+def _looks_json(t):
+    t = (t or "").strip()
+    return t.startswith("{") or t.startswith("[")
+
+
+def _count_outbounds(obj):
+    if isinstance(obj, list) and obj:
+        obj = obj[0]
+    if isinstance(obj, dict):
+        obs = obj.get("outbounds")
+        if isinstance(obs, list):
+            return len(obs)
+    return 0
+
+
 def is_healthy(old_text, new_text):
+    """
+    Защита от деградации контента.
+    - JSON vs JSON: сравниваем число outbounds; смена IP/доменов НЕ блокируется.
+    - Не-JSON vs JSON или наоборот: смена формата разрешается, если новый валиден.
+    - Не-JSON vs не-JSON: старая логика по числу строк и протоколам.
+    """
     if not old_text:
         return True
+    if not new_text or not new_text.strip():
+        return False
+
+    old_is_json = _looks_json(old_text)
+    new_is_json = _looks_json(new_text)
+
+    # --- JSON vs JSON ---
+    if old_is_json and new_is_json:
+        try:
+            old_j = json.loads(old_text)
+            new_j = json.loads(new_text)
+        except Exception:
+            print("[guard] битый JSON — пропуск")
+            return False
+
+        old_ob = _count_outbounds(old_j)
+        new_ob = _count_outbounds(new_j)
+        print(f"[guard] JSON outbounds: {old_ob} -> {new_ob}")
+
+        if new_ob == 0:
+            print("[guard] новый JSON без outbounds — пропуск")
+            return False
+        if old_ob > 0 and new_ob < old_ob * 0.5:
+            print(f"[guard] outbounds усохли: {old_ob} -> {new_ob} — пропуск")
+            return False
+        return True
+
+    # --- Смена формата ---
+    if old_is_json != new_is_json:
+        if new_is_json:
+            try:
+                new_j = json.loads(new_text)
+            except Exception:
+                print("[guard] новый JSON битый — пропуск")
+                return False
+            new_ob = _count_outbounds(new_j)
+            if new_ob > 0:
+                print(f"[guard] смена формата на JSON (outbounds={new_ob}) — разрешаем")
+                return True
+            print("[guard] смена формата на JSON без outbounds — пропуск")
+            return False
+        else:
+            new_lines = [l for l in new_text.splitlines() if l.strip()]
+            if new_lines:
+                print(f"[guard] смена формата на не-JSON (lines={len(new_lines)}) — разрешаем")
+                return True
+            return False
+
+    # --- Не-JSON vs не-JSON ---
     old_lines = [l for l in old_text.splitlines() if l.strip()]
     new_lines = [l for l in new_text.splitlines() if l.strip()]
     if not old_lines:
@@ -332,7 +402,7 @@ def main():
     clients = extract_clients(data)
     print(f"[list] всего клиентов в /clients: {len(clients)}")
 
-    # Полная диагностика списка клиентов
+    # Диагностика списка клиентов
     for i, c in enumerate(clients):
         if isinstance(c, dict):
             u = c.get("uuid") or c.get("id") or c.get("sub_id")
@@ -440,6 +510,7 @@ def main():
 
     save_state(state)
 
+    # Агрегат tv1n-vpn.txt
     if ok:
         parts = []
         for u in ok:
@@ -460,7 +531,7 @@ def main():
     else:
         print("[agg] нечего агрегировать (ok пуст)")
 
-    # jsDelivr-зеркало: пробуем отдать через CDN как резервный канал
+    # jsDelivr-зеркало (резервный канал)
     if GH_REPO:
         try:
             base_jsd = f"https://cdn.jsdelivr.net/gh/{GH_REPO}@main/"
