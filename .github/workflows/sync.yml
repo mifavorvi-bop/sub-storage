@@ -49,6 +49,8 @@ jobs:
           CF_TOKEN: ${{ secrets.CF_TOKEN }}
           GL_TOKEN: ${{ secrets.GL_TOKEN }}
           GL_REPO: ${{ secrets.GL_REPO }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
           HI_OUT_NAME: tv1n-vpn.txt
         run: python sync.py
 
