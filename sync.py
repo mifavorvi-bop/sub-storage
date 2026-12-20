@@ -2,12 +2,9 @@
 sync.py — серверная часть синхронизации подписок.
 Читает секреты H1_* и HI_* (оба префикса).
 Приоритетный User-Agent: Happ/1.0 (панель H1Cloud режет остальные).
-Полная диагностика + jsDelivr-зеркало + исправленный guard для JSON-конфигов.
-Встроенный MINI-AI: построчный аудит sync.py, YAML-workflow и логов.
+В конце — один итог: ✅ / ⚠️ / ❌.
 """
-import os, re, json, base64, random, socket, time, subprocess, hashlib, ast
-import tokenize
-import io
+import os, re, json, base64, random, socket, time, subprocess, hashlib
 import urllib3
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -36,8 +33,6 @@ CF_KV      = os.getenv("CF_KV") or ""
 CF_TOKEN   = os.getenv("CF_TOKEN") or ""
 GL_TOKEN   = os.getenv("GL_TOKEN") or ""
 GL_REPO    = os.getenv("GL_REPO") or ""
-TG_TOKEN   = os.getenv("TG_TOKEN") or ""
-TG_CHAT    = os.getenv("TG_CHAT") or ""
 OUT_DIR    = Path(os.getenv("HI_OUT_DIR", "."))
 CACHE_DIR  = Path(os.getenv("HI_CACHE_DIR", ".cache_sync"))
 STATE_FILE = CACHE_DIR / "state.json"
@@ -49,8 +44,7 @@ CACHE_DIR.mkdir(parents=True, exist_ok=True)
 print("[env]", {n: bool(os.getenv(n)) for n in
       ("H1_API_URL", "HI_API_URL", "H1_API_TOKEN", "HI_API_TOKEN",
        "H1_API_URLS", "HI_API_URLS", "H1_BOOTSTRAP_DOMAIN", "HI_BOOTSTRAP_DOMAIN",
-       "CF_ACCOUNT", "CF_KV", "CF_TOKEN", "GL_TOKEN", "GL_REPO",
-       "TG_TOKEN", "TG_CHAT")})
+       "CF_ACCOUNT", "CF_KV", "CF_TOKEN", "GL_TOKEN", "GL_REPO")})
 
 UA_PRIMARY = "Happ/1.0 (v2rayNG)"
 UA_FALLBACK = [
@@ -345,206 +339,10 @@ def publish(uuid, data):
             print(f"[purge] {uuid}: {e}")
 
 
-# ============================================================
-# MINI-AI: ПОСТРОЧНЫЙ АУДИТ sync.py
-# ============================================================
-
-DANGEROUS_PATTERNS = [
-    (r"\beval\s*\(", "eval() — опасно, выполнение строки как кода"),
-    (r"\bexec\s*\(", "exec() — опасно, выполнение строки как кода"),
-    (r"\bpickle\s*\.", "pickle — небезопасная десериализация"),
-    (r"\bos\.system\s*\(", "os.system() — лучше subprocess"),
-    (r"\bshell\s*=\s*True", "shell=True — риск инъекции"),
-    (r"\binput\s*\(", "input() — в CI не работает"),
-    (r"\bassert\b", "assert — может быть отключён через -O"),
-    (r"\bTODO\b", "TODO — незавершённая задача"),
-    (r"\bFIXME\b", "FIXME — известный баг"),
-    (r"\bXXX\b", "XXX — подозрительное место"),
-    (r"\bpass\s*$", "одиночный pass — возможно, заглушка"),
-]
-
-
-def line_by_line_audit(path: Path):
-    """
-    Проверяет КАЖДУЮ строку файла:
-    - отступы (табы, смешение, кратность 4)
-    - длина строки
-    - опасные паттерны
-    - пустые/битые строки
-    - CRLF / BOM
-    Возвращает (ok_count, warn_count, err_count, details)
-    """
-    details = []
-    ok_count = warn_count = err_count = 0
-
-    try:
-        raw = path.read_bytes()
-        text = raw.decode("utf-8")
-    except Exception as e:
-        return 0, 0, 1, [f"❌ не удалось прочитать {path}: {e}"]
-
-    if raw.startswith(b"\xef\xbb\xbf"):
-        warn_count += 1
-        details.append("⚠️  BOM в начале файла — лучше убрать")
-    if b"\r\n" in raw:
-        warn_count += 1
-        details.append("⚠️  CRLF в файле — лучше LF")
-
-    lines = text.splitlines()
-    total = len(lines)
-
-    for i, line in enumerate(lines, start=1):
-        stripped = line.lstrip(" \t")
-        if not stripped.strip():
-            continue  # пустая строка — ок
-
-        # Табы
-        if "\t" in line[:len(line) - len(stripped)]:
-            err_count += 1
-            details.append(f"❌ строка {i}: таб в отступе")
-            continue
-
-        # Смешение табов и пробелов
-        if "\t" in line[:len(line) - len(stripped)] and " " in line[:len(line) - len(stripped)]:
-            err_count += 1
-            details.append(f"❌ строка {i}: смешение табов и пробелов")
-            continue
-
-        # Кратность 4
-        indent = len(line) - len(stripped)
-        if indent % 4 != 0:
-            warn_count += 1
-            details.append(f"⚠️  строка {i}: отступ {indent} не кратен 4")
-
-        # Длина
-        if len(line) > 120:
-            warn_count += 1
-            details.append(f"⚠️  строка {i}: длина {len(line)} > 120")
-
-        # Опасные паттерны
-        for pat, msg in DANGEROUS_PATTERNS:
-            if re.search(pat, line):
-                # except-pass — осознанно, не ругаемся
-                if pat == r"\bpass\s*$" and "except" in "\n".join(lines[max(0, i-3):i]):
-                    continue
-                warn_count += 1
-                details.append(f"⚠️  строка {i}: {msg}")
-
-        # Голый except
-        if re.match(r"^\s*except\s*:", line):
-            err_count += 1
-            details.append(f"❌ строка {i}: голый except — ловит всё, включая Ctrl+C")
-        elif re.match(r"^\s*except\s+Exception\s*:", line):
-            # допустимо, но если без as — предупреждение
-            if " as " not in line:
-                warn_count += 1
-                details.append(f"⚠️  строка {i}: except Exception без as — теряется стек")
-
-        # print в критичных местах — не ругаемся, это CLI-скрипт
-        ok_count += 1
-
-    return ok_count, warn_count, err_count, details
-
-
-def audit_functions(path: Path):
-    """Проверяет каждую функцию в файле: есть ли return, нет ли pass-заглушки."""
-    details = []
-    try:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-    except Exception as e:
-        return [f"❌ AST не парсится: {e}"]
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef):
-            name = node.name
-            has_return = any(isinstance(n, ast.Return) for n in ast.walk(node))
-            only_pass = (
-                len(node.body) == 1 and isinstance(node.body[0], ast.Pass)
-            )
-            if only_pass:
-                details.append(f"⚠️  функция {name}(): только pass — заглушка")
-            elif not has_return and not name.startswith("_") and name not in ("main", "publish", "save_state", "send_telegram_report"):
-                details.append(f"⚠️  функция {name}(): нет return")
-    if not details:
-        details.append("✅ все функции выглядят завершёнными")
-    return details
-
-
-def audit_workflow_yaml():
-    """Проверяет YAML-workflow рядом с репо (если есть)."""
-    details = []
-    wf = Path(".github/workflows/sync.yml")
-    if not wf.exists():
-        return ["⚠️  .github/workflows/sync.yml не найден — пропуск"]
-
-    text = wf.read_text(encoding="utf-8")
-    lines = text.splitlines()
-
-    # Табы в YAML — смерть
-    for i, line in enumerate(lines, start=1):
-        if "\t" in line[:len(line) - len(line.lstrip(" \t"))]:
-            details.append(f"❌ YAML строка {i}: таб в отступе")
-
-    # Ключевые поля
-    required = ["concurrency:", "permissions:", "timeout-minutes:", "fetch-depth:"]
-    for key in required:
-        if key not in text:
-            details.append(f"⚠️  YAML: отсутствует {key}")
-
-    # Ключ кэша не должен содержать run_id
-    if "run_id" in text:
-        details.append("❌ YAML: run_id в ключе кэша — кэш никогда не попадёт")
-
-    # shopt для nullglob
-    if "shopt -s nullglob" not in text:
-        details.append("⚠️  YAML: нет shopt -s nullglob — упадёт при отсутствии .txt")
-
-    if not details:
-        details.append("✅ YAML-workflow выглядит корректно")
-    return details
-
-
-def audit_logs():
-    """Ищет в stdout подозрительные строки: Traceback, Exception, ERROR."""
-    # В Python stdout уже напечатан; здесь мы не можем его перечитать.
-    # Поэтому проверяем только те строки, которые сами записали в глобальный буфер.
-    # Используем простой буфер: audit_buffer.
-    details = []
-    buf = globals().get("_LOG_BUFFER", [])
-    for i, line in enumerate(buf, start=1):
-        if any(x in line for x in ("Traceback", "Exception", "ERROR", "FATAL")):
-            details.append(f"⚠️  лог #{i}: {line[:120]}")
-    if not details:
-        details.append("✅ в логах нет Traceback/Exception/ERROR")
-    return details
-
-
-# Глобальный буфер для audit_logs (заполняется через print-обёртку)
-_LOG_BUFFER = []
-
-
-def _log(msg):
-    _LOG_BUFFER.append(str(msg))
-    print(msg)
-
-
-def send_telegram_report(text):
-    if not TG_TOKEN or not TG_CHAT:
-        return
-    try:
-        requests.post(
-            f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-            json={"chat_id": TG_CHAT, "text": text[:4000]},
-            timeout=15)
-        print("[telegram] отчёт отправлен")
-    except Exception as e:
-        print(f"[telegram] ошибка: {e}")
-
-
 def main():
     ms = panel_mirrors()
     if not ms:
-        print("H1_API_URL / HI_API_URL не заданы — выход")
+        print("❌ H1_API_URL / HI_API_URL не заданы — выход")
         return
     for m in ms:
         h = urlsplit(m).hostname if "://" in m else m
@@ -574,7 +372,7 @@ def main():
     if raw_clients is None:
         raw_clients = cache_get("clients.json")
         if raw_clients is None:
-            print("нет зеркал и кэша — выход")
+            print("❌ нет зеркал и кэша — выход")
             return
         print("[cache] список клиентов из кэша")
 
@@ -587,7 +385,7 @@ def main():
             try:
                 data = json.loads(cb)
             except Exception:
-                print("[json] кэш тоже битый — выход")
+                print("❌ кэш тоже битый — выход")
                 return
         else:
             return
@@ -702,6 +500,8 @@ def main():
 
     save_state(state)
 
+    # Агрегат tv1n-vpn.txt — без json.loads, просто по размеру
+    agg_written = False
     if ok:
         parts = []
         for u in ok:
@@ -712,13 +512,16 @@ def main():
             agg = "\n".join(parts) + "\n"
             agg_path = OUT_DIR / OUT_NAME
             old_agg = agg_path.read_text(encoding="utf-8", errors="ignore") if agg_path.exists() else None
-            if is_healthy(old_agg, agg):
+            agg_ok = True
+            if old_agg and len(agg) < len(old_agg) * 0.5:
+                agg_ok = False
+                print(f"[agg] усохло: {len(old_agg)} -> {len(agg)} — пропуск")
+            if agg_ok:
                 write_atomic(agg_path, agg)
+                agg_written = True
                 print(f"[agg] {OUT_NAME}: {len(parts)} подписок, "
                       f"{len([l for l in agg.splitlines() if l.strip()])} строк, "
                       f"has_spain={has_spain(agg)}")
-            else:
-                print(f"[agg] {OUT_NAME}: защита сработала — пропуск")
     else:
         print("[agg] нечего агрегировать (ok пуст)")
 
@@ -750,47 +553,21 @@ def main():
           f"пропущено={len(skipped)}  защита={len(guarded)}")
     print(f"готово: {len(ok)} подписок обновлено и опубликовано")
 
-    # ============================================================
-    # MINI-AI: ПОСТРОЧНЫЙ АУДИТ
-    # ============================================================
-    print("=" * 60)
-    print("[MINI-AI] ПОСТРОЧНЫЙ АУДИТ sync.py")
-    print("-" * 60)
-    src = Path(__file__)
-    ok_c, warn_c, err_c, details = line_by_line_audit(src)
-    print(f"строк: ok={ok_c}  warn={warn_c}  err={err_c}")
-    for d in details[:50]:
-        print(d)
-    if len(details) > 50:
-        print(f"... и ещё {len(details) - 50} замечаний")
-
-    print("-" * 60)
-    print("[MINI-AI] АУДИТ ФУНКЦИЙ")
-    for d in audit_functions(src):
-        print(d)
-
-    print("-" * 60)
-    print("[MINI-AI] АУДИТ WORKFLOW YAML")
-    for d in audit_workflow_yaml():
-        print(d)
-
-    print("-" * 60)
-    print("[MINI-AI] АУДИТ ЛОГОВ")
-    for d in audit_logs():
-        print(d)
-
-    print("=" * 60)
-
-    # Telegram-отчёт (опционально)
-    report_lines = []
-    report_lines.append("[MINI-AI] ПОСТРОЧНЫЙ АУДИТ")
-    report_lines.append(f"строк: ok={ok_c} warn={warn_c} err={err_c}")
-    report_lines.extend(details[:20])
-    report_lines.append("ФУНКЦИИ:")
-    report_lines.extend(audit_functions(src))
-    report_lines.append("YAML:")
-    report_lines.extend(audit_workflow_yaml())
-    send_telegram_report("\n".join(report_lines))
+    # ---- ФИНАЛЬНЫЙ ИТОГ: ✅ / ⚠️ / ❌ ----
+    print("=" * 50)
+    if not API_TOKEN or not ms:
+        print("❌ КРИТИЧНО: нет токена или URL")
+    elif len(ok) == 0 and len(errored) == 0:
+        print("⚠️  ВНИМАНИЕ: ok=0, все подписки 403/пропущены")
+    elif len(errored) > 0:
+        print(f"⚠️  ВНИМАНИЕ: ошибок={len(errored)}, но {len(ok)} обновлено")
+    elif len(guarded) > 0:
+        print(f"⚠️  ВНИМАНИЕ: guard сработал на {len(guarded)}, {len(ok)} обновлено")
+    elif len(ok) > 0:
+        print(f"✅ ВСЁ ОК: {len(ok)} подписок обновлено, {len(denied)}×403, агрегат={'да' if agg_written else 'нет'}")
+    else:
+        print("⚠️  ВНИМАНИЕ: нет обновлений")
+    print("=" * 50)
 
 
 if __name__ == "__main__":
