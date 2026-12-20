@@ -29,10 +29,10 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: .cache_sync
-          key: sub-cache-v4-${{ github.ref_name }}-${{ hashFiles('sync.py') }}
+          key: sub-cache-v5-${{ github.ref_name }}-${{ hashFiles('sync.py') }}
           restore-keys: |
-            sub-cache-v4-${{ github.ref_name }}-
-            sub-cache-v4-
+            sub-cache-v5-${{ github.ref_name }}-
+            sub-cache-v5-
 
       - env:
           H1_API_URL: ${{ secrets.H1_API_URL }}
