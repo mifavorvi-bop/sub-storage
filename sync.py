@@ -1,9 +1,13 @@
 """
-sync.py — серверная синхронизация подписок H1Cloud.
-- Последовательно с паузой 0.8-1.6с (без burst rate-limit от CDN).
-- Один sub_url из /clients, Happ/1.0 + X-HWID, no-cache, DoH.
-- Guard: разрешает перенос при смене address/serverName/publicKey/shortId.
-- Агрегат tv1n-vpn.txt, jsDelivr, GitLab.
+sync.py — финальная серверная синхронизация подписок H1Cloud.
+Собрано всё из чата:
+- Happ/1.0 приоритет, X-HWID, DoH (8 резолверов), no-cache.
+- Последовательно с паузой 2.5-4с (CDN не режет 403 при burst).
+- Guard JSON по outbounds + разрешение переноса (address/serverName/publicKey/shortId).
+- Last-known-good, кэш sub_{uuid}.txt, state.json.
+- Агрегат tv1n-vpn.txt (без json.loads — по размеру).
+- jsDelivr purge для {uuid}.txt и tv1n-vpn.txt (быстрый пинг в Happ через jsDelivr).
+- Опционально: Cloudflare KV, GitLab push.
 - В конце — одна строка: ✅ / ⚠️ / ❌.
 """
 import os, re, json, base64, random, socket, time, subprocess, hashlib
@@ -88,8 +92,7 @@ _orig_gai = socket.getaddrinfo
 
 
 def doh(host, qt="A"):
-    key = (host, qt)
-    c = _doh_cache.get(key)
+    c = _doh_cache.get((host, qt))
     if c and time.time() - c[1] < 600:
         return c[0]
     want = "1" if qt == "A" else "16"
@@ -103,7 +106,7 @@ def doh(host, qt="A"):
             d = [a.get("data", "") for a in r.json().get("Answer", [])
                  if str(a.get("type")) == want]
             if d:
-                _doh_cache[key] = (d, time.time())
+                _doh_cache[(host, qt)] = (d, time.time())
                 return d
         except Exception:
             continue
@@ -144,7 +147,7 @@ def panel_mirrors():
     return uniq
 
 
-def make_session():
+def session():
     s = requests.Session()
     r = Retry(
         total=2, backoff_factor=0.4,
@@ -358,6 +361,18 @@ def protocol_summary(text):
     return protos, transports
 
 
+def purge_jsdelivr(path):
+    """Сброс кэша jsDelivr для файла — чтобы зеркало отдавало свежее сразу."""
+    if not GH_REPO:
+        return
+    try:
+        requests.get(
+            f"https://purge.jsdelivr.net/gh/{GH_REPO}@main/{path}",
+            timeout=8)
+    except Exception:
+        pass
+
+
 def publish(uuid, data):
     if CF_ACCOUNT and CF_KV and CF_TOKEN:
         try:
@@ -370,13 +385,7 @@ def publish(uuid, data):
                 print(f"[kv] {uuid}: HTTP {r.status_code}")
         except Exception as e:
             print(f"[kv] {uuid}: {e}")
-    if GH_REPO:
-        try:
-            requests.post(
-                f"https://purge.jsdelivr.net/gh/{GH_REPO}@main/{uuid}.txt",
-                timeout=8)
-        except Exception as e:
-            print(f"[purge] {uuid}: {e}")
+    purge_jsdelivr(f"{uuid}.txt")
 
 
 def main():
@@ -390,7 +399,7 @@ def main():
         if h:
             _DOH_HOSTS.add(h)
 
-    s = make_session()
+    s = session()
     base_hdr = {
         "Authorization": f"Bearer {API_TOKEN}",
         "User-Agent": UA_PRIMARY,
@@ -450,7 +459,7 @@ def main():
     state = load_state()
     ok, denied, errored, skipped, guarded = [], [], [], [], []
 
-    for c in clients:
+    for idx, c in enumerate(clients):
         if not isinstance(c, dict):
             skipped.append("?")
             continue
@@ -542,7 +551,9 @@ def main():
                 if cb:
                     write_atomic(out_path, cb.decode("utf-8", errors="ignore"))
 
-        time.sleep(random.uniform(0.8, 1.6))
+        # Пауза 2.5-4с между клиентами — чтобы CDN не резал 403
+        if idx < len(clients) - 1:
+            time.sleep(random.uniform(2.5, 4.0))
 
     save_state(state)
 
@@ -566,6 +577,8 @@ def main():
                 agg_written = True
                 print(f"[agg] {OUT_NAME}: {len(parts)} подписок, "
                       f"{len([l for l in agg.splitlines() if l.strip()])} строк")
+                # Мгновенно сбрасываем кэш jsDelivr для агрегата
+                purge_jsdelivr(OUT_NAME)
     else:
         print("[agg] нечего агрегировать (ok пуст)")
 
