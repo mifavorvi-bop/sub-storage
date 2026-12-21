@@ -1,14 +1,12 @@
 """
-sync.py — финальная серверная синхронизация подписок H1Cloud.
-- Один sub_url из /clients (без альтернативных хостов — они тормозили).
-- Параллельно 4 потока, короткие таймауты.
-- Happ/1.0 приоритет, X-HWID, DoH, no-cache.
+sync.py — серверная синхронизация подписок H1Cloud.
+- Последовательно с паузой 0.8-1.6с (без burst rate-limit от CDN).
+- Один sub_url из /clients, Happ/1.0 + X-HWID, no-cache, DoH.
 - Guard: разрешает перенос при смене address/serverName/publicKey/shortId.
 - Агрегат tv1n-vpn.txt, jsDelivr, GitLab.
 - В конце — одна строка: ✅ / ⚠️ / ❌.
 """
-import os, re, json, base64, random, socket, time, subprocess, hashlib, threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import os, re, json, base64, random, socket, time, subprocess, hashlib
 import urllib3
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -41,7 +39,6 @@ OUT_DIR    = Path(os.getenv("HI_OUT_DIR", "."))
 CACHE_DIR  = Path(os.getenv("HI_CACHE_DIR", ".cache_sync"))
 STATE_FILE = CACHE_DIR / "state.json"
 OUT_NAME   = os.getenv("HI_OUT_NAME", "tv1n-vpn.txt")
-MAX_WORKERS = int(os.getenv("HI_WORKERS", "4"))
 
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -86,15 +83,13 @@ DOH = [
 ]
 
 _doh_cache = {}
-_doh_lock = threading.Lock()
 _DOH_HOSTS = set()
 _orig_gai = socket.getaddrinfo
 
 
 def doh(host, qt="A"):
     key = (host, qt)
-    with _doh_lock:
-        c = _doh_cache.get(key)
+    c = _doh_cache.get(key)
     if c and time.time() - c[1] < 600:
         return c[0]
     want = "1" if qt == "A" else "16"
@@ -108,8 +103,7 @@ def doh(host, qt="A"):
             d = [a.get("data", "") for a in r.json().get("Answer", [])
                  if str(a.get("type")) == want]
             if d:
-                with _doh_lock:
-                    _doh_cache[key] = (d, time.time())
+                _doh_cache[key] = (d, time.time())
                 return d
         except Exception:
             continue
@@ -162,17 +156,6 @@ def make_session():
     return s
 
 
-_thread_local = threading.local()
-
-
-def get_session():
-    s = getattr(_thread_local, "s", None)
-    if s is None:
-        s = make_session()
-        _thread_local.s = s
-    return s
-
-
 def fetch(url, s, headers, tries=2):
     last = None
     for i in range(tries):
@@ -191,6 +174,7 @@ def fetch_with_happ_retry(url, s, base_headers, tries=1):
     h.setdefault("Pragma", "no-cache")
     r = fetch(url, s, h, tries=tries)
     if r.status_code == 403:
+        time.sleep(random.uniform(0.5, 0.9))
         h2 = dict(base_headers)
         h2["User-Agent"] = UA_PRIMARY
         h2["Cache-Control"] = "no-cache"
@@ -390,117 +374,9 @@ def publish(uuid, data):
         try:
             requests.post(
                 f"https://purge.jsdelivr.net/gh/{GH_REPO}@main/{uuid}.txt",
-                timeout=10)
+                timeout=8)
         except Exception as e:
             print(f"[purge] {uuid}: {e}")
-
-
-def process_client(c):
-    res = {
-        "uuid": None, "status": "skip",
-        "sub": None, "has_spain": False, "lines": 0,
-        "protos": [], "transports": [], "state_entry": None, "msg": "",
-    }
-
-    if not isinstance(c, dict):
-        res["uuid"] = "?"
-        return res
-
-    uuid_raw = c.get("uuid") or c.get("id") or c.get("sub_id")
-    sub = c.get("sub_url") or c.get("subscription_url") or c.get("link")
-    if not uuid_raw or not isinstance(sub, str) or not sub.startswith("http"):
-        res["uuid"] = str(uuid_raw)
-        res["sub"] = sub
-        return res
-
-    uuid = re.sub(r"[^\w.-]", "_", str(uuid_raw))
-    res["uuid"] = uuid
-    res["sub"] = sub
-
-    h = urlsplit(sub).hostname
-    if h:
-        _DOH_HOSTS.add(h)
-
-    s = get_session()
-    sh = {
-        "User-Agent": pick_ua(),
-        "Accept": "*/*",
-        "Accept-Language": random.choice(ACCEPT_LANG),
-        "Cache-Control": "no-cache",
-        "Pragma": "no-cache",
-        "X-HWID": "tv1n-sync-bot-0001",
-        "x-device-os": "Linux",
-        "x-device-model": "SyncBot",
-    }
-
-    out_path = OUT_DIR / f"{uuid}.txt"
-    old_text = None
-    if out_path.exists():
-        try:
-            old_text = out_path.read_text(encoding="utf-8", errors="ignore")
-        except Exception:
-            old_text = None
-
-    try:
-        r = fetch_with_happ_retry(sub, s, sh, tries=1)
-        text = (r.text or "").strip()
-        r_code = r.status_code
-    except Exception as e:
-        res["status"] = "error"
-        res["msg"] = str(e)
-        if not out_path.exists():
-            cb = cache_get(f"sub_{uuid}.txt")
-            if cb:
-                write_atomic(out_path, cb.decode("utf-8", errors="ignore"))
-        return res
-
-    if text.startswith("aHR0c"):
-        try:
-            dec = base64.b64decode(text + "==").decode("utf-8", errors="ignore").strip()
-            if dec.startswith("http"):
-                dh = urlsplit(dec).hostname
-                if dh:
-                    _DOH_HOSTS.add(dh)
-                r = fetch_with_happ_retry(dec, s, sh, tries=1)
-                text = (r.text or "").strip()
-                r_code = r.status_code
-        except Exception:
-            pass
-
-    if r_code == 200 and text and not text.startswith("<"):
-        if not is_healthy(old_text, text):
-            res["status"] = "guard"
-            return res
-        protos, transports = protocol_summary(text)
-        res["protos"] = protos
-        res["transports"] = transports
-        res["has_spain"] = has_spain(text)
-        res["lines"] = len([l for l in text.splitlines() if l.strip()])
-        write_atomic(out_path, text)
-        cache_put(f"sub_{uuid}.txt", text.encode("utf-8"))
-        res["state_entry"] = {
-            "sha256": sha256(text),
-            "lines": res["lines"],
-            "ts": int(time.time()),
-            "has_spain": res["has_spain"],
-            "sub_url": sub,
-            "protos": protos,
-            "transports": transports,
-        }
-        publish(uuid, text.encode("utf-8"))
-        res["status"] = "ok"
-        return res
-
-    if r_code == 403:
-        res["status"] = "denied"
-    else:
-        res["status"] = "error"
-
-    if not out_path.exists():
-        cb = cache_get(f"sub_{uuid}.txt")
-        if cb:
-            write_atomic(out_path, cb.decode("utf-8", errors="ignore"))
-    return res
 
 
 def main():
@@ -514,7 +390,7 @@ def main():
         if h:
             _DOH_HOSTS.add(h)
 
-    s = get_session()
+    s = make_session()
     base_hdr = {
         "Authorization": f"Bearer {API_TOKEN}",
         "User-Agent": UA_PRIMARY,
@@ -574,39 +450,99 @@ def main():
     state = load_state()
     ok, denied, errored, skipped, guarded = [], [], [], [], []
 
-    results = []
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        futs = {ex.submit(process_client, c): c for c in clients}
-        for fut in as_completed(futs):
+    for c in clients:
+        if not isinstance(c, dict):
+            skipped.append("?")
+            continue
+        uuid_raw = c.get("uuid") or c.get("id") or c.get("sub_id")
+        sub = c.get("sub_url") or c.get("subscription_url") or c.get("link")
+        if not uuid_raw or not isinstance(sub, str) or not sub.startswith("http"):
+            skipped.append(str(uuid_raw))
+            continue
+
+        uuid = re.sub(r"[^\w.-]", "_", str(uuid_raw))
+        h = urlsplit(sub).hostname
+        if h:
+            _DOH_HOSTS.add(h)
+
+        sh = {
+            "User-Agent": pick_ua(),
+            "Accept": "*/*",
+            "Accept-Language": random.choice(ACCEPT_LANG),
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+            "X-HWID": "tv1n-sync-bot-0001",
+            "x-device-os": "Linux",
+            "x-device-model": "SyncBot",
+        }
+        out_path = OUT_DIR / f"{uuid}.txt"
+        old_text = None
+        if out_path.exists():
             try:
-                results.append(fut.result())
-            except Exception as e:
-                print(f"[thread-err] {e}")
+                old_text = out_path.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                old_text = None
 
-    for res in results:
-        u = res.get("uuid")
-        st = res.get("status")
-        if st == "ok":
-            ok.append(u)
-            if res.get("state_entry"):
-                state[u] = res["state_entry"]
-            print(f"[ok] {u} lines={res.get('lines')} "
-                  f"has_spain={res.get('has_spain')} "
-                  f"protos={res.get('protos')} transports={res.get('transports')}")
-        elif st == "denied":
-            denied.append(u)
-            print(f"[403] {u} — панель отказала")
-        elif st == "guard":
-            guarded.append(u)
-            print(f"[guard] {u} — пропуск перезаписи")
-        elif st == "skip":
-            skipped.append(u)
-        else:
-            errored.append(u)
-            print(f"[err] {u}: {res.get('msg','')}")
+        try:
+            r = fetch_with_happ_retry(sub, s, sh, tries=1)
+            text = (r.text or "").strip()
+            r_code = r.status_code
 
-    elapsed = time.time() - t_start
-    print(f"[timing] обработка клиентов: {elapsed:.1f}s (workers={MAX_WORKERS})")
+            if text.startswith("aHR0c"):
+                try:
+                    dec = base64.b64decode(text + "==").decode("utf-8", errors="ignore").strip()
+                    if dec.startswith("http"):
+                        dh = urlsplit(dec).hostname
+                        if dh:
+                            _DOH_HOSTS.add(dh)
+                        r = fetch_with_happ_retry(dec, s, sh, tries=1)
+                        text = (r.text or "").strip()
+                        r_code = r.status_code
+                except Exception:
+                    pass
+
+            if r_code == 200 and text and not text.startswith("<"):
+                if not is_healthy(old_text, text):
+                    guarded.append(uuid)
+                    print(f"[guard] {uuid} — пропуск перезаписи")
+                else:
+                    protos, transports = protocol_summary(text)
+                    lines = len([l for l in text.splitlines() if l.strip()])
+                    sp = has_spain(text)
+                    write_atomic(out_path, text)
+                    cache_put(f"sub_{uuid}.txt", text.encode("utf-8"))
+                    state[uuid] = {
+                        "sha256": sha256(text),
+                        "lines": lines,
+                        "ts": int(time.time()),
+                        "has_spain": sp,
+                        "sub_url": sub,
+                        "protos": protos,
+                        "transports": transports,
+                    }
+                    publish(uuid, text.encode("utf-8"))
+                    ok.append(uuid)
+                    print(f"[ok] {uuid} lines={lines} has_spain={sp} "
+                          f"protos={protos} transports={transports}")
+            elif r_code == 403:
+                denied.append(uuid)
+                print(f"[403] {uuid} — панель отказала")
+            else:
+                errored.append(uuid)
+                print(f"[{r_code}] {uuid} — last-known-good")
+                if not out_path.exists():
+                    cb = cache_get(f"sub_{uuid}.txt")
+                    if cb:
+                        write_atomic(out_path, cb.decode("utf-8", errors="ignore"))
+        except Exception as e:
+            errored.append(uuid)
+            print(f"[err] {uuid}: {e} — last-known-good")
+            if not out_path.exists():
+                cb = cache_get(f"sub_{uuid}.txt")
+                if cb:
+                    write_atomic(out_path, cb.decode("utf-8", errors="ignore"))
+
+        time.sleep(random.uniform(0.8, 1.6))
 
     save_state(state)
 
@@ -654,6 +590,7 @@ def main():
         except Exception as e:
             print(f"[gitlab] {e}")
 
+    elapsed = time.time() - t_start
     print("=" * 50)
     print(f"ИТОГО: всего={len(clients)}  обновлено(200)={len(ok)}  "
           f"403_панель={len(denied)}  ошибки={len(errored)}  "
