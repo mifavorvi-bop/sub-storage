@@ -1,8 +1,12 @@
 """
-sync.py — серверная часть синхронизации подписок.
-Читает секреты H1_* и HI_* (оба префикса).
-Приоритетный User-Agent: Happ/1.0 (панель H1Cloud режет остальные).
-В конце — один итог: ✅ / ⚠️ / ❌.
+sync.py — финальная серверная синхронизация подписок H1Cloud.
+- Перепроверяет актуальный sub_url в кабинете по UUID.
+- Тянет только свежее (no-cache, Happ/1.0, X-HWID, DoH).
+- Guard разрешает перенос серверов (смена address/serverName/publicKey/shortId),
+  даже если outbounds стало меньше.
+- Поддержка всех протоколов/транспортов в проверках и логах.
+- Агрегат tv1n-vpn.txt, jsDelivr, GitLab (опционально).
+- В конце — один итог: ✅ / ⚠️ / ❌.
 """
 import os, re, json, base64, random, socket, time, subprocess, hashlib
 import urllib3
@@ -52,6 +56,8 @@ UA_FALLBACK = [
     "Happ/1.0",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
 ]
 
 
@@ -167,10 +173,14 @@ def fetch(url, s, headers, tries=4):
 def fetch_with_happ_retry(url, s, base_headers, tries=4):
     h = dict(base_headers)
     h["User-Agent"] = pick_ua()
+    h.setdefault("Cache-Control", "no-cache")
+    h.setdefault("Pragma", "no-cache")
     r = fetch(url, s, h, tries=tries)
     if r.status_code == 403:
         h2 = dict(base_headers)
         h2["User-Agent"] = UA_PRIMARY
+        h2["Cache-Control"] = "no-cache"
+        h2["Pragma"] = "no-cache"
         try:
             r2 = fetch(url, s, h2, tries=tries)
             print(f"[retry-happ] {urlsplit(url).hostname}: HTTP {r2.status_code}")
@@ -232,6 +242,50 @@ def _count_outbounds(obj):
     return 0
 
 
+def _extract_endpoints(obj):
+    """
+    Собирает все address + serverName + publicKey + shortId из JSON
+    (поддержка vless/vmess/trojan/ss/hysteria/tuic/wireguard и транспортов
+    tcp/ws/grpc/xhttp/kcp/h2/reality/tls/xtls).
+    """
+    addrs = set()
+    srv_names = set()
+    pubkeys = set()
+    short_ids = set()
+
+    def walk(x):
+        if isinstance(x, dict):
+            if "address" in x and isinstance(x["address"], str):
+                addrs.add(x["address"])
+            if "serverName" in x and isinstance(x["serverName"], str):
+                srv_names.add(x["serverName"])
+            if "publicKey" in x and isinstance(x["publicKey"], str):
+                pubkeys.add(x["publicKey"])
+            if "shortId" in x and isinstance(x["shortId"], str):
+                short_ids.add(x["shortId"])
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+
+    walk(obj)
+    return addrs, srv_names, pubkeys, short_ids
+
+
+PROTOCOL_RE = re.compile(
+    r"(?i)\b(vless|vmess|trojan|shadowsocks|ss|hysteria2?|hy2|tuic|wireguard|wg|socks|http)\b"
+)
+TRANSPORT_RE = re.compile(
+    r"(?i)\b(grpc|xhttp|splithttp|tcp|ws|websocket|kcp|mkcp|h2|httpupgrade|reality|tls|xtls)\b"
+)
+
+
+def _protocols_and_transports(text):
+    return set(m.group(1).lower() for m in PROTOCOL_RE.finditer(text)), \
+           set(m.group(1).lower() for m in TRANSPORT_RE.finditer(text))
+
+
 def is_healthy(old_text, new_text):
     if not old_text:
         return True
@@ -251,13 +305,32 @@ def is_healthy(old_text, new_text):
 
         old_ob = _count_outbounds(old_j)
         new_ob = _count_outbounds(new_j)
-        print(f"[guard] JSON outbounds: {old_ob} -> {new_ob}")
+
+        oa, os_, op, oi = _extract_endpoints(old_j)
+        na, ns, np_, ni = _extract_endpoints(new_j)
+
+        addrs_changed = bool(oa and na and oa != na)
+        srv_changed = bool(os_ and ns and os_ != ns)
+        pub_changed = bool(op and np_ and op != np_)
+        sid_changed = bool(oi and ni and oi != ni)
+
+        print(f"[guard] JSON outbounds: {old_ob} -> {new_ob}, "
+              f"addr_changed={addrs_changed}, srv_changed={srv_changed}, "
+              f"pub_changed={pub_changed}, sid_changed={sid_changed}")
 
         if new_ob == 0:
             print("[guard] новый JSON без outbounds — пропуск")
             return False
+
+        # Если что-то из реквизитов серверов изменилось — это перенос/обновление.
+        # Разрешаем, даже если outbounds стало меньше.
+        if addrs_changed or srv_changed or pub_changed or sid_changed:
+            print("[guard] реквизиты серверов изменились — разрешаем (перенос/обновление)")
+            return True
+
+        # Реквизиты те же, но outbounds резко усохли — блокируем.
         if old_ob > 0 and new_ob < old_ob * 0.5:
-            print(f"[guard] outbounds усохли: {old_ob} -> {new_ob} — пропуск")
+            print(f"[guard] outbounds усохли: {old_ob} -> {new_ob} (реквизиты те же) — пропуск")
             return False
         return True
 
@@ -281,6 +354,7 @@ def is_healthy(old_text, new_text):
                 return True
             return False
 
+    # не-JSON vs не-JSON
     old_lines = [l for l in old_text.splitlines() if l.strip()]
     new_lines = [l for l in new_text.splitlines() if l.strip()]
     if not old_lines:
@@ -318,6 +392,11 @@ def has_spain(text):
     return bool(re.search(r"(?i)spain|испани|es\d|es-|\bES\b", text))
 
 
+def protocol_summary(text):
+    protos, transports = _protocols_and_transports(text)
+    return sorted(protos), sorted(transports)
+
+
 def publish(uuid, data):
     if CF_ACCOUNT and CF_KV and CF_TOKEN:
         try:
@@ -339,6 +418,42 @@ def publish(uuid, data):
             print(f"[purge] {uuid}: {e}")
 
 
+def refresh_sub_url(base, uuid_raw, s, hdr):
+    """
+    Перепроверяет актуальный sub_url в кабинете по UUID.
+    Пробует несколько эндпоинтов. Возвращает (new_sub, source) или (None, None).
+    """
+    candidates = [
+        f"{base}/clients/{uuid_raw}",
+        f"{base}/client/{uuid_raw}",
+        f"{base}/clients?id={uuid_raw}",
+        f"{base}/clients?uuid={uuid_raw}",
+    ]
+    for url in candidates:
+        try:
+            r = fetch_with_happ_retry(url, s, hdr)
+            if r.status_code != 200 or not r.content:
+                continue
+            try:
+                j = r.json()
+            except Exception:
+                continue
+            obj = j
+            if isinstance(obj, dict):
+                for k in ("client", "data", "item", "result"):
+                    if isinstance(obj.get(k), dict):
+                        obj = obj[k]
+                        break
+            if isinstance(obj, dict):
+                new_sub = (obj.get("sub_url") or obj.get("subscription_url")
+                           or obj.get("link"))
+                if isinstance(new_sub, str) and new_sub.startswith("http"):
+                    return new_sub, url
+        except Exception:
+            continue
+    return None, None
+
+
 def main():
     ms = panel_mirrors()
     if not ms:
@@ -349,20 +464,26 @@ def main():
         if h:
             _DOH_HOSTS.add(h)
     s = session()
-    hdr = {
+    base_hdr = {
         "Authorization": f"Bearer {API_TOKEN}",
         "User-Agent": UA_PRIMARY,
         "Accept": "application/json, text/plain, */*",
         "Accept-Language": random.choice(ACCEPT_LANG),
         "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+        "X-HWID": "tv1n-sync-bot-0001",
+        "x-device-os": "Linux",
+        "x-device-model": "SyncBot",
     }
 
     raw_clients = None
+    base_used = None
     for base in ms:
         try:
-            r = fetch_with_happ_retry(f"{base}/clients", s, hdr)
+            r = fetch_with_happ_retry(f"{base}/clients", s, base_hdr)
             if r.status_code == 200 and r.content:
                 raw_clients = r.content
+                base_used = base
                 cache_put("clients.json", raw_clients)
                 break
             else:
@@ -405,18 +526,36 @@ def main():
 
     state = load_state()
     ok, denied, errored, skipped, guarded = [], [], [], [], []
+    refreshed = []
 
     for c in clients:
         if not isinstance(c, dict):
             skipped.append("?")
             continue
-        uuid = c.get("uuid") or c.get("id") or c.get("sub_id")
+        uuid_raw = c.get("uuid") or c.get("id") or c.get("sub_id")
         sub = c.get("sub_url") or c.get("subscription_url") or c.get("link")
-        if not uuid or not isinstance(sub, str) or not sub.startswith("http"):
-            skipped.append(str(uuid))
-            print(f"[skip] uuid={uuid} sub={sub!r} — нет валидного sub_url")
+        if not uuid_raw or not isinstance(sub, str) or not sub.startswith("http"):
+            skipped.append(str(uuid_raw))
+            print(f"[skip] uuid={uuid_raw} sub={sub!r} — нет валидного sub_url")
             continue
-        uuid = re.sub(r"[^\w.-]", "_", str(uuid))
+        uuid = re.sub(r"[^\w.-]", "_", str(uuid_raw))
+
+        # === Перепроверка sub_url в кабинете ===
+        if base_used:
+            new_sub, src = refresh_sub_url(base_used, uuid_raw, s, base_hdr)
+            if new_sub:
+                if new_sub != sub:
+                    print(f"[refresh] {uuid}: sub_url изменился")
+                    print(f"[refresh]   было:  {sub}")
+                    print(f"[refresh]   стало: {new_sub}")
+                    print(f"[refresh]   источник: {src}")
+                    refreshed.append(uuid)
+                    sub = new_sub
+                else:
+                    print(f"[refresh] {uuid}: sub_url актуален ({src})")
+            else:
+                print(f"[refresh] {uuid}: не удалось перепроверить, используем старый")
+
         h = urlsplit(sub).hostname
         if h:
             _DOH_HOSTS.add(h)
@@ -425,6 +564,11 @@ def main():
             "User-Agent": pick_ua(),
             "Accept": "*/*",
             "Accept-Language": random.choice(ACCEPT_LANG),
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+            "X-HWID": "tv1n-sync-bot-0001",
+            "x-device-os": "Linux",
+            "x-device-model": "SyncBot",
         }
         out_path = OUT_DIR / f"{uuid}.txt"
         old_text = None
@@ -437,14 +581,19 @@ def main():
         print(f"[diag] === {uuid} ===")
         print(f"[diag] sub_url={sub}")
         if old_text is not None:
-            print(f"[diag] old: len={len(old_text)} lines={len([l for l in old_text.splitlines() if l.strip()])} has_spain={has_spain(old_text)}")
+            op, ot = protocol_summary(old_text)
+            print(f"[diag] old: len={len(old_text)} "
+                  f"lines={len([l for l in old_text.splitlines() if l.strip()])} "
+                  f"has_spain={has_spain(old_text)} protos={op} transports={ot}")
         else:
             print("[diag] old: файла нет")
 
         try:
             r = fetch_with_happ_retry(sub, s, sh)
             text = r.text.strip()
-            print(f"[diag] fetch: status={r.status_code} len={len(text)} has_spain={has_spain(text)}")
+            np_, nt = protocol_summary(text)
+            print(f"[diag] fetch: status={r.status_code} len={len(text)} "
+                  f"has_spain={has_spain(text)} protos={np_} transports={nt}")
 
             if text.startswith("aHR0c"):
                 try:
@@ -456,7 +605,9 @@ def main():
                         print(f"[diag] base64 -> {dec}")
                         r = fetch_with_happ_retry(dec, s, sh)
                         text = r.text.strip()
-                        print(f"[diag] base64 fetch: status={r.status_code} len={len(text)} has_spain={has_spain(text)}")
+                        np_, nt = protocol_summary(text)
+                        print(f"[diag] base64 fetch: status={r.status_code} len={len(text)} "
+                              f"has_spain={has_spain(text)} protos={np_} transports={nt}")
                 except Exception as e:
                     print(f"[diag] base64 err: {e}")
 
@@ -472,10 +623,14 @@ def main():
                     "lines": len([l for l in text.splitlines() if l.strip()]),
                     "ts": int(time.time()),
                     "has_spain": has_spain(text),
+                    "sub_url": sub,
+                    "protos": np_,
+                    "transports": nt,
                 }
                 publish(uuid, text.encode("utf-8"))
                 ok.append(uuid)
-                print(f"[ok] {uuid} записан, lines={state[uuid]['lines']} has_spain={state[uuid]['has_spain']}")
+                print(f"[ok] {uuid} записан, lines={state[uuid]['lines']} "
+                      f"has_spain={state[uuid]['has_spain']}")
             elif r.status_code == 403:
                 denied.append(uuid)
                 print(f"[403] {uuid} — панель отказала")
@@ -500,7 +655,6 @@ def main():
 
     save_state(state)
 
-    # Агрегат tv1n-vpn.txt — без json.loads, просто по размеру
     agg_written = False
     if ok:
         parts = []
@@ -550,10 +704,10 @@ def main():
     print("=" * 50)
     print(f"ИТОГО: всего={len(clients)}  обновлено(200)={len(ok)}  "
           f"403_панель={len(denied)}  ошибки={len(errored)}  "
-          f"пропущено={len(skipped)}  защита={len(guarded)}")
+          f"пропущено={len(skipped)}  защита={len(guarded)}  "
+          f"обновлено_ссылок={len(refreshed)}")
     print(f"готово: {len(ok)} подписок обновлено и опубликовано")
 
-    # ---- ФИНАЛЬНЫЙ ИТОГ: ✅ / ⚠️ / ❌ ----
     print("=" * 50)
     if not API_TOKEN or not ms:
         print("❌ КРИТИЧНО: нет токена или URL")
@@ -564,7 +718,9 @@ def main():
     elif len(guarded) > 0:
         print(f"⚠️  ВНИМАНИЕ: guard сработал на {len(guarded)}, {len(ok)} обновлено")
     elif len(ok) > 0:
-        print(f"✅ ВСЁ ОК: {len(ok)} подписок обновлено, {len(denied)}×403, агрегат={'да' if agg_written else 'нет'}")
+        print(f"✅ ВСЁ ОК: {len(ok)} подписок обновлено, {len(denied)}×403, "
+              f"агрегат={'да' if agg_written else 'нет'}, "
+              f"ссылок обновлено={len(refreshed)}")
     else:
         print("⚠️  ВНИМАНИЕ: нет обновлений")
     print("=" * 50)
