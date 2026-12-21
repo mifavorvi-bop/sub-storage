@@ -1,13 +1,9 @@
 """
 sync.py — финальная серверная синхронизация подписок H1Cloud.
-Собрано всё из чата:
-- Happ/1.0 приоритет, X-HWID, DoH (8 резолверов), no-cache.
-- Последовательно с паузой 2.5-4с (CDN не режет 403 при burst).
+- X-HWID только для /clients (не для sub_url — иначе CDN режет 403 остальные).
+- Happ/1.0 приоритет, DoH, no-cache.
 - Guard JSON по outbounds + разрешение переноса (address/serverName/publicKey/shortId).
-- Last-known-good, кэш sub_{uuid}.txt, state.json.
-- Агрегат tv1n-vpn.txt (без json.loads — по размеру).
-- jsDelivr purge для {uuid}.txt и tv1n-vpn.txt (быстрый пинг в Happ через jsDelivr).
-- Опционально: Cloudflare KV, GitLab push.
+- Last-known-good, кэш, state.json, агрегат tv1n-vpn.txt, jsDelivr purge, GitLab.
 - В конце — одна строка: ✅ / ⚠️ / ❌.
 """
 import os, re, json, base64, random, socket, time, subprocess, hashlib
@@ -177,7 +173,7 @@ def fetch_with_happ_retry(url, s, base_headers, tries=1):
     h.setdefault("Pragma", "no-cache")
     r = fetch(url, s, h, tries=tries)
     if r.status_code == 403:
-        time.sleep(random.uniform(0.5, 0.9))
+        time.sleep(random.uniform(0.3, 0.6))
         h2 = dict(base_headers)
         h2["User-Agent"] = UA_PRIMARY
         h2["Cache-Control"] = "no-cache"
@@ -362,7 +358,6 @@ def protocol_summary(text):
 
 
 def purge_jsdelivr(path):
-    """Сброс кэша jsDelivr для файла — чтобы зеркало отдавало свежее сразу."""
     if not GH_REPO:
         return
     try:
@@ -400,6 +395,8 @@ def main():
             _DOH_HOSTS.add(h)
 
     s = session()
+
+    # X-HWID и device-заголовки — ТОЛЬКО для /clients
     base_hdr = {
         "Authorization": f"Bearer {API_TOKEN}",
         "User-Agent": UA_PRIMARY,
@@ -474,15 +471,13 @@ def main():
         if h:
             _DOH_HOSTS.add(h)
 
+        # ВАЖНО: для sub_url — БЕЗ X-HWID и device-заголовков
         sh = {
             "User-Agent": pick_ua(),
             "Accept": "*/*",
             "Accept-Language": random.choice(ACCEPT_LANG),
             "Cache-Control": "no-cache",
             "Pragma": "no-cache",
-            "X-HWID": "tv1n-sync-bot-0001",
-            "x-device-os": "Linux",
-            "x-device-model": "SyncBot",
         }
         out_path = OUT_DIR / f"{uuid}.txt"
         old_text = None
@@ -551,9 +546,8 @@ def main():
                 if cb:
                     write_atomic(out_path, cb.decode("utf-8", errors="ignore"))
 
-        # Пауза 2.5-4с между клиентами — чтобы CDN не резал 403
         if idx < len(clients) - 1:
-            time.sleep(random.uniform(2.5, 4.0))
+            time.sleep(random.uniform(0.5, 1.2))
 
     save_state(state)
 
@@ -577,7 +571,6 @@ def main():
                 agg_written = True
                 print(f"[agg] {OUT_NAME}: {len(parts)} подписок, "
                       f"{len([l for l in agg.splitlines() if l.strip()])} строк")
-                # Мгновенно сбрасываем кэш jsDelivr для агрегата
                 purge_jsdelivr(OUT_NAME)
     else:
         print("[agg] нечего агрегировать (ok пуст)")
