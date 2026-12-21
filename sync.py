@@ -1,9 +1,9 @@
 """
 sync.py — финальная серверная синхронизация подписок H1Cloud.
-- Параллельная обработка клиентов (ThreadPoolExecutor, 4 потока).
-- Fallback на альтернативные хосты/пути для sub_url (без cdn., api., /api/sub/).
+- Один sub_url из /clients (без альтернативных хостов — они тормозили).
+- Параллельно 4 потока, короткие таймауты.
 - Happ/1.0 приоритет, X-HWID, DoH, no-cache.
-- Guard: разрешает перенос серверов (смена address/serverName/publicKey/shortId).
+- Guard: разрешает перенос при смене address/serverName/publicKey/shortId.
 - Агрегат tv1n-vpn.txt, jsDelivr, GitLab.
 - В конце — одна строка: ✅ / ⚠️ / ❌.
 """
@@ -100,11 +100,11 @@ def doh(host, qt="A"):
     want = "1" if qt == "A" else "16"
     resolvers = list(DOH)
     random.shuffle(resolvers)
-    for s_url in resolvers:
+    for s_url in resolvers[:4]:
         try:
             r = requests.get(
                 s_url, params={"name": host, "type": qt},
-                headers={"accept": "application/dns-json"}, timeout=6)
+                headers={"accept": "application/dns-json"}, timeout=4)
             d = [a.get("data", "") for a in r.json().get("Answer", [])
                  if str(a.get("type")) == want]
             if d:
@@ -153,8 +153,8 @@ def panel_mirrors():
 def make_session():
     s = requests.Session()
     r = Retry(
-        total=3, backoff_factor=0.6,
-        status_forcelist=(408, 425, 429, 500, 502, 503, 504),
+        total=2, backoff_factor=0.4,
+        status_forcelist=(408, 429, 500, 502, 503, 504),
         allowed_methods=False, raise_on_status=False)
     a = HTTPAdapter(max_retries=r, pool_maxsize=12)
     s.mount("https://", a)
@@ -177,10 +177,10 @@ def fetch(url, s, headers, tries=2):
     last = None
     for i in range(tries):
         try:
-            return s.get(url, headers=headers, verify=VERIFY_TLS, timeout=(4, 20))
+            return s.get(url, headers=headers, verify=VERIFY_TLS, timeout=(3, 12))
         except Exception as e:
             last = e
-            time.sleep(random.uniform(0.4, 1.0) * (i + 1))
+            time.sleep(0.3 * (i + 1))
     raise last if last else RuntimeError("fetch failed")
 
 
@@ -196,8 +196,7 @@ def fetch_with_happ_retry(url, s, base_headers, tries=1):
         h2["Cache-Control"] = "no-cache"
         h2["Pragma"] = "no-cache"
         try:
-            r2 = fetch(url, s, h2, tries=tries)
-            return r2
+            return fetch(url, s, h2, tries=tries)
         except Exception:
             pass
     return r
@@ -314,10 +313,10 @@ def is_healthy(old_text, new_text):
             print("[guard] новый JSON без outbounds — пропуск")
             return False
         if addrs_changed or srv_changed or pub_changed or sid_changed:
-            print("[guard] реквизиты серверов изменились — разрешаем (перенос/обновление)")
+            print("[guard] реквизиты серверов изменились — разрешаем")
             return True
         if old_ob > 0 and new_ob < old_ob * 0.5:
-            print(f"[guard] outbounds усохли: {old_ob} -> {new_ob} (реквизиты те же) — пропуск")
+            print(f"[guard] outbounds усохли: {old_ob} -> {new_ob} — пропуск")
             return False
         return True
 
@@ -328,8 +327,7 @@ def is_healthy(old_text, new_text):
             except Exception:
                 return False
             return _count_outbounds(new_j) > 0
-        else:
-            return bool([l for l in new_text.splitlines() if l.strip()])
+        return bool([l for l in new_text.splitlines() if l.strip()])
 
     old_lines = [l for l in old_text.splitlines() if l.strip()]
     new_lines = [l for l in new_text.splitlines() if l.strip()]
@@ -337,14 +335,8 @@ def is_healthy(old_text, new_text):
         return True
     if not new_lines:
         return False
-    ratio = len(new_lines) / len(old_lines)
-    if ratio < 0.6:
+    if len(new_lines) < len(old_lines) * 0.6:
         print(f"[guard] усохло: {len(old_lines)} -> {len(new_lines)}")
-        return False
-    old_protos = {l.split("://")[0] for l in old_lines if "://" in l}
-    new_protos = {l.split("://")[0] for l in new_lines if "://" in l}
-    if old_protos and not (old_protos & new_protos):
-        print(f"[guard] протоколы исчезли: {old_protos} -> {new_protos}")
         return False
     return True
 
@@ -382,53 +374,6 @@ def protocol_summary(text):
     return protos, transports
 
 
-def sub_url_candidates(sub):
-    """До 4 альтернативных URL: оригинал, без cdn., api/sub поддомены, /api/sub/."""
-    cands = [sub]
-    try:
-        parsed = urlsplit(sub)
-        host = parsed.hostname or ""
-        path = parsed.path or ""
-        query = parsed.query or ""
-        scheme = parsed.scheme or "https"
-        port = parsed.port
-
-        alt_hosts = []
-        if host.startswith("cdn."):
-            base = host[4:]
-            alt_hosts.extend([base, f"api.{base}", f"sub.{base}"])
-        elif host.startswith("api.") or host.startswith("sub.") or host.startswith("app."):
-            base = host.split(".", 1)[1]
-            alt_hosts.extend([f"cdn.{base}", base])
-        elif host.startswith("www."):
-            alt_hosts.append(host[4:])
-        else:
-            alt_hosts.extend([f"cdn.{host}", f"api.{host}"])
-
-        for h in alt_hosts:
-            if port:
-                u = f"{scheme}://{h}:{port}{path}"
-            else:
-                u = f"{scheme}://{h}{path}"
-            if query:
-                u += f"?{query}"
-            cands.append(u)
-
-        if "/sub/" in path:
-            uuid_part = path.split("/sub/", 1)[-1].rstrip("/")
-            cands.append(f"{scheme}://{host}/api/sub/{uuid_part}")
-    except Exception:
-        pass
-
-    seen = set()
-    out = []
-    for c in cands:
-        if c not in seen:
-            seen.add(c)
-            out.append(c)
-    return out[:4]
-
-
 def publish(uuid, data):
     if CF_ACCOUNT and CF_KV and CF_TOKEN:
         try:
@@ -436,7 +381,7 @@ def publish(uuid, data):
                 f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT}"
                 f"/storage/kv/namespaces/{CF_KV}/values/{uuid}",
                 headers={"Authorization": f"Bearer {CF_TOKEN}"},
-                data=data, timeout=25)
+                data=data, timeout=15)
             if r.status_code >= 400:
                 print(f"[kv] {uuid}: HTTP {r.status_code}")
         except Exception as e:
@@ -445,18 +390,16 @@ def publish(uuid, data):
         try:
             requests.post(
                 f"https://purge.jsdelivr.net/gh/{GH_REPO}@main/{uuid}.txt",
-                timeout=15)
+                timeout=10)
         except Exception as e:
             print(f"[purge] {uuid}: {e}")
 
 
-def process_client(c, base_hdr):
+def process_client(c):
     res = {
         "uuid": None, "status": "skip",
-        "sub": None, "used_sub": None,
-        "has_spain": False, "lines": 0,
-        "protos": [], "transports": [],
-        "state_entry": None, "msg": "",
+        "sub": None, "has_spain": False, "lines": 0,
+        "protos": [], "transports": [], "state_entry": None, "msg": "",
     }
 
     if not isinstance(c, dict):
@@ -498,53 +441,41 @@ def process_client(c, base_hdr):
         except Exception:
             old_text = None
 
-    text = ""
-    r_code = 0
-    used_sub = sub
-    last_err = None
-    for cand in sub_url_candidates(sub):
-        ch = urlsplit(cand).hostname
-        if ch:
-            _DOH_HOSTS.add(ch)
+    try:
+        r = fetch_with_happ_retry(sub, s, sh, tries=1)
+        text = (r.text or "").strip()
+        r_code = r.status_code
+    except Exception as e:
+        res["status"] = "error"
+        res["msg"] = str(e)
+        if not out_path.exists():
+            cb = cache_get(f"sub_{uuid}.txt")
+            if cb:
+                write_atomic(out_path, cb.decode("utf-8", errors="ignore"))
+        return res
+
+    if text.startswith("aHR0c"):
         try:
-            r = fetch_with_happ_retry(cand, s, sh, tries=1)
-            r_code = r.status_code
-            t = (r.text or "").strip()
-            if r_code == 200 and t and not t.startswith("<"):
-                text = t
-                used_sub = cand
-                break
-        except Exception as e:
-            last_err = e
-            continue
+            dec = base64.b64decode(text + "==").decode("utf-8", errors="ignore").strip()
+            if dec.startswith("http"):
+                dh = urlsplit(dec).hostname
+                if dh:
+                    _DOH_HOSTS.add(dh)
+                r = fetch_with_happ_retry(dec, s, sh, tries=1)
+                text = (r.text or "").strip()
+                r_code = r.status_code
+        except Exception:
+            pass
 
-    res["used_sub"] = used_sub
-
-    if text:
-        if text.startswith("aHR0c"):
-            try:
-                dec = base64.b64decode(text + "==").decode("utf-8", errors="ignore").strip()
-                if dec.startswith("http"):
-                    dh = urlsplit(dec).hostname
-                    if dh:
-                        _DOH_HOSTS.add(dh)
-                    r = fetch_with_happ_retry(dec, s, sh, tries=1)
-                    t2 = (r.text or "").strip()
-                    if r.status_code == 200 and t2:
-                        text = t2
-            except Exception:
-                pass
-
+    if r_code == 200 and text and not text.startswith("<"):
+        if not is_healthy(old_text, text):
+            res["status"] = "guard"
+            return res
         protos, transports = protocol_summary(text)
         res["protos"] = protos
         res["transports"] = transports
         res["has_spain"] = has_spain(text)
         res["lines"] = len([l for l in text.splitlines() if l.strip()])
-
-        if not is_healthy(old_text, text):
-            res["status"] = "guard"
-            return res
-
         write_atomic(out_path, text)
         cache_put(f"sub_{uuid}.txt", text.encode("utf-8"))
         res["state_entry"] = {
@@ -552,7 +483,7 @@ def process_client(c, base_hdr):
             "lines": res["lines"],
             "ts": int(time.time()),
             "has_spain": res["has_spain"],
-            "sub_url": used_sub,
+            "sub_url": sub,
             "protos": protos,
             "transports": transports,
         }
@@ -562,9 +493,6 @@ def process_client(c, base_hdr):
 
     if r_code == 403:
         res["status"] = "denied"
-    elif last_err is not None:
-        res["status"] = "error"
-        res["msg"] = str(last_err)
     else:
         res["status"] = "error"
 
@@ -576,6 +504,7 @@ def process_client(c, base_hdr):
 
 
 def main():
+    t_start = time.time()
     ms = panel_mirrors()
     if not ms:
         print("❌ H1_API_URL / HI_API_URL не заданы — выход")
@@ -641,43 +570,32 @@ def main():
             st = c.get("status")
             ex = c.get("expires") or c.get("expire") or c.get("expiry")
             print(f"[diag-list {i}] uuid={u} status={st} expires={ex} sub={su}")
-        else:
-            print(f"[diag-list {i}] non-dict: {type(c).__name__}")
 
     state = load_state()
     ok, denied, errored, skipped, guarded = [], [], [], [], []
-    refreshed = []
 
-    t_start = time.time()
     results = []
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        futs = {ex.submit(process_client, c, base_hdr): c for c in clients}
+        futs = {ex.submit(process_client, c): c for c in clients}
         for fut in as_completed(futs):
             try:
-                res = fut.result()
+                results.append(fut.result())
             except Exception as e:
                 print(f"[thread-err] {e}")
-                continue
-            results.append(res)
 
     for res in results:
         u = res.get("uuid")
         st = res.get("status")
-        used = res.get("used_sub")
-        orig_sub = res.get("sub")
-        if used and orig_sub and used != orig_sub:
-            refreshed.append(u)
-            print(f"[refresh] {u}: sub_url заменён на {used}")
         if st == "ok":
             ok.append(u)
             if res.get("state_entry"):
                 state[u] = res["state_entry"]
-            print(f"[ok] {u} записан, lines={res.get('lines')} "
+            print(f"[ok] {u} lines={res.get('lines')} "
                   f"has_spain={res.get('has_spain')} "
                   f"protos={res.get('protos')} transports={res.get('transports')}")
         elif st == "denied":
             denied.append(u)
-            print(f"[403] {u} — панель отказала (все кандидаты)")
+            print(f"[403] {u} — панель отказала")
         elif st == "guard":
             guarded.append(u)
             print(f"[guard] {u} — пропуск перезаписи")
@@ -685,7 +603,7 @@ def main():
             skipped.append(u)
         else:
             errored.append(u)
-            print(f"[err] {u}: {res.get('msg','')} — last-known-good")
+            print(f"[err] {u}: {res.get('msg','')}")
 
     elapsed = time.time() - t_start
     print(f"[timing] обработка клиентов: {elapsed:.1f}s (workers={MAX_WORKERS})")
@@ -711,19 +629,17 @@ def main():
                 write_atomic(agg_path, agg)
                 agg_written = True
                 print(f"[agg] {OUT_NAME}: {len(parts)} подписок, "
-                      f"{len([l for l in agg.splitlines() if l.strip()])} строк, "
-                      f"has_spain={has_spain(agg)}")
+                      f"{len([l for l in agg.splitlines() if l.strip()])} строк")
     else:
         print("[agg] нечего агрегировать (ok пуст)")
 
     if GH_REPO:
         try:
             base_jsd = f"https://cdn.jsdelivr.net/gh/{GH_REPO}@main/"
-            print(f"[mirror-jsdelivr] base={base_jsd}")
             for u in ok:
                 try:
-                    rj = requests.get(f"{base_jsd}{u}.txt", timeout=10)
-                    print(f"[mirror-jsdelivr] {u}: HTTP {rj.status_code} len={len(rj.text)}")
+                    rj = requests.get(f"{base_jsd}{u}.txt", timeout=6)
+                    print(f"[mirror-jsdelivr] {u}: HTTP {rj.status_code}")
                 except Exception as e:
                     print(f"[mirror-jsdelivr] {u}: {e}")
         except Exception as e:
@@ -734,7 +650,7 @@ def main():
             subprocess.run(
                 ["git", "push", "--force",
                  f"https://oauth2:{GL_TOKEN}@gitlab.com/{GL_REPO}.git", "main"],
-                check=False, timeout=120)
+                check=False, timeout=60)
         except Exception as e:
             print(f"[gitlab] {e}")
 
@@ -742,9 +658,7 @@ def main():
     print(f"ИТОГО: всего={len(clients)}  обновлено(200)={len(ok)}  "
           f"403_панель={len(denied)}  ошибки={len(errored)}  "
           f"пропущено={len(skipped)}  защита={len(guarded)}  "
-          f"замен_url={len(refreshed)}  время={elapsed:.1f}s")
-    print(f"готово: {len(ok)} подписок обновлено и опубликовано")
-
+          f"время={elapsed:.1f}s")
     print("=" * 50)
     if not API_TOKEN or not ms:
         print("❌ КРИТИЧНО: нет токена или URL")
@@ -756,8 +670,7 @@ def main():
         print(f"⚠️  ВНИМАНИЕ: guard сработал на {len(guarded)}, {len(ok)} обновлено")
     elif len(ok) > 0:
         print(f"✅ ВСЁ ОК: {len(ok)} подписок обновлено, {len(denied)}×403, "
-              f"агрегат={'да' if agg_written else 'нет'}, "
-              f"замен_url={len(refreshed)}, время={elapsed:.1f}s")
+              f"агрегат={'да' if agg_written else 'нет'}, время={elapsed:.1f}s")
     else:
         print("⚠️  ВНИМАНИЕ: нет обновлений")
     print("=" * 50)
