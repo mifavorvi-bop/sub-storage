@@ -1,14 +1,14 @@
 """
 sync.py — финальная серверная синхронизация подписок H1Cloud.
-- Перепроверяет актуальный sub_url в кабинете по UUID.
-- Тянет только свежее (no-cache, Happ/1.0, X-HWID, DoH).
-- Guard разрешает перенос серверов (смена address/serverName/publicKey/shortId),
-  даже если outbounds стало меньше.
-- Поддержка всех протоколов/транспортов в проверках и логах.
-- Агрегат tv1n-vpn.txt, jsDelivr, GitLab (опционально).
-- В конце — один итог: ✅ / ⚠️ / ❌.
+- Параллельная обработка клиентов (ThreadPoolExecutor, 4 потока).
+- Fallback на альтернативные хосты/пути для sub_url (без cdn., api., /api/sub/).
+- Happ/1.0 приоритет, X-HWID, DoH, no-cache.
+- Guard: разрешает перенос серверов (смена address/serverName/publicKey/shortId).
+- Агрегат tv1n-vpn.txt, jsDelivr, GitLab.
+- В конце — одна строка: ✅ / ⚠️ / ❌.
 """
-import os, re, json, base64, random, socket, time, subprocess, hashlib
+import os, re, json, base64, random, socket, time, subprocess, hashlib, threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import urllib3
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -41,6 +41,7 @@ OUT_DIR    = Path(os.getenv("HI_OUT_DIR", "."))
 CACHE_DIR  = Path(os.getenv("HI_CACHE_DIR", ".cache_sync"))
 STATE_FILE = CACHE_DIR / "state.json"
 OUT_NAME   = os.getenv("HI_OUT_NAME", "tv1n-vpn.txt")
+MAX_WORKERS = int(os.getenv("HI_WORKERS", "4"))
 
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -56,8 +57,6 @@ UA_FALLBACK = [
     "Happ/1.0",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
 ]
 
 
@@ -87,26 +86,30 @@ DOH = [
 ]
 
 _doh_cache = {}
+_doh_lock = threading.Lock()
 _DOH_HOSTS = set()
 _orig_gai = socket.getaddrinfo
 
 
 def doh(host, qt="A"):
-    c = _doh_cache.get((host, qt))
+    key = (host, qt)
+    with _doh_lock:
+        c = _doh_cache.get(key)
     if c and time.time() - c[1] < 600:
         return c[0]
     want = "1" if qt == "A" else "16"
     resolvers = list(DOH)
     random.shuffle(resolvers)
-    for s in resolvers:
+    for s_url in resolvers:
         try:
             r = requests.get(
-                s, params={"name": host, "type": qt},
+                s_url, params={"name": host, "type": qt},
                 headers={"accept": "application/dns-json"}, timeout=6)
             d = [a.get("data", "") for a in r.json().get("Answer", [])
                  if str(a.get("type")) == want]
             if d:
-                _doh_cache[(host, qt)] = (d, time.time())
+                with _doh_lock:
+                    _doh_cache[key] = (d, time.time())
                 return d
         except Exception:
             continue
@@ -147,10 +150,10 @@ def panel_mirrors():
     return uniq
 
 
-def session():
+def make_session():
     s = requests.Session()
     r = Retry(
-        total=5, backoff_factor=1.2,
+        total=3, backoff_factor=0.6,
         status_forcelist=(408, 425, 429, 500, 502, 503, 504),
         allowed_methods=False, raise_on_status=False)
     a = HTTPAdapter(max_retries=r, pool_maxsize=12)
@@ -159,18 +162,29 @@ def session():
     return s
 
 
-def fetch(url, s, headers, tries=4):
+_thread_local = threading.local()
+
+
+def get_session():
+    s = getattr(_thread_local, "s", None)
+    if s is None:
+        s = make_session()
+        _thread_local.s = s
+    return s
+
+
+def fetch(url, s, headers, tries=2):
     last = None
     for i in range(tries):
         try:
-            return s.get(url, headers=headers, verify=VERIFY_TLS, timeout=(5, 25))
+            return s.get(url, headers=headers, verify=VERIFY_TLS, timeout=(4, 20))
         except Exception as e:
             last = e
-            time.sleep(random.uniform(1, 2) * (i + 1))
+            time.sleep(random.uniform(0.4, 1.0) * (i + 1))
     raise last if last else RuntimeError("fetch failed")
 
 
-def fetch_with_happ_retry(url, s, base_headers, tries=4):
+def fetch_with_happ_retry(url, s, base_headers, tries=1):
     h = dict(base_headers)
     h["User-Agent"] = pick_ua()
     h.setdefault("Cache-Control", "no-cache")
@@ -183,10 +197,9 @@ def fetch_with_happ_retry(url, s, base_headers, tries=4):
         h2["Pragma"] = "no-cache"
         try:
             r2 = fetch(url, s, h2, tries=tries)
-            print(f"[retry-happ] {urlsplit(url).hostname}: HTTP {r2.status_code}")
             return r2
-        except Exception as e:
-            print(f"[retry-happ] {urlsplit(url).hostname}: {e}")
+        except Exception:
+            pass
     return r
 
 
@@ -243,25 +256,17 @@ def _count_outbounds(obj):
 
 
 def _extract_endpoints(obj):
-    """
-    Собирает все address + serverName + publicKey + shortId из JSON
-    (поддержка vless/vmess/trojan/ss/hysteria/tuic/wireguard и транспортов
-    tcp/ws/grpc/xhttp/kcp/h2/reality/tls/xtls).
-    """
-    addrs = set()
-    srv_names = set()
-    pubkeys = set()
-    short_ids = set()
+    addrs, srv_names, pubkeys, short_ids = set(), set(), set(), set()
 
     def walk(x):
         if isinstance(x, dict):
-            if "address" in x and isinstance(x["address"], str):
+            if isinstance(x.get("address"), str):
                 addrs.add(x["address"])
-            if "serverName" in x and isinstance(x["serverName"], str):
+            if isinstance(x.get("serverName"), str):
                 srv_names.add(x["serverName"])
-            if "publicKey" in x and isinstance(x["publicKey"], str):
+            if isinstance(x.get("publicKey"), str):
                 pubkeys.add(x["publicKey"])
-            if "shortId" in x and isinstance(x["shortId"], str):
+            if isinstance(x.get("shortId"), str):
                 short_ids.add(x["shortId"])
             for v in x.values():
                 walk(v)
@@ -271,19 +276,6 @@ def _extract_endpoints(obj):
 
     walk(obj)
     return addrs, srv_names, pubkeys, short_ids
-
-
-PROTOCOL_RE = re.compile(
-    r"(?i)\b(vless|vmess|trojan|shadowsocks|ss|hysteria2?|hy2|tuic|wireguard|wg|socks|http)\b"
-)
-TRANSPORT_RE = re.compile(
-    r"(?i)\b(grpc|xhttp|splithttp|tcp|ws|websocket|kcp|mkcp|h2|httpupgrade|reality|tls|xtls)\b"
-)
-
-
-def _protocols_and_transports(text):
-    return set(m.group(1).lower() for m in PROTOCOL_RE.finditer(text)), \
-           set(m.group(1).lower() for m in TRANSPORT_RE.finditer(text))
 
 
 def is_healthy(old_text, new_text):
@@ -321,14 +313,9 @@ def is_healthy(old_text, new_text):
         if new_ob == 0:
             print("[guard] новый JSON без outbounds — пропуск")
             return False
-
-        # Если что-то из реквизитов серверов изменилось — это перенос/обновление.
-        # Разрешаем, даже если outbounds стало меньше.
         if addrs_changed or srv_changed or pub_changed or sid_changed:
             print("[guard] реквизиты серверов изменились — разрешаем (перенос/обновление)")
             return True
-
-        # Реквизиты те же, но outbounds резко усохли — блокируем.
         if old_ob > 0 and new_ob < old_ob * 0.5:
             print(f"[guard] outbounds усохли: {old_ob} -> {new_ob} (реквизиты те же) — пропуск")
             return False
@@ -339,22 +326,11 @@ def is_healthy(old_text, new_text):
             try:
                 new_j = json.loads(new_text)
             except Exception:
-                print("[guard] новый JSON битый — пропуск")
                 return False
-            new_ob = _count_outbounds(new_j)
-            if new_ob > 0:
-                print(f"[guard] смена формата на JSON (outbounds={new_ob}) — разрешаем")
-                return True
-            print("[guard] смена формата на JSON без outbounds — пропуск")
-            return False
+            return _count_outbounds(new_j) > 0
         else:
-            new_lines = [l for l in new_text.splitlines() if l.strip()]
-            if new_lines:
-                print(f"[guard] смена формата на не-JSON (lines={len(new_lines)}) — разрешаем")
-                return True
-            return False
+            return bool([l for l in new_text.splitlines() if l.strip()])
 
-    # не-JSON vs не-JSON
     old_lines = [l for l in old_text.splitlines() if l.strip()]
     new_lines = [l for l in new_text.splitlines() if l.strip()]
     if not old_lines:
@@ -392,9 +368,65 @@ def has_spain(text):
     return bool(re.search(r"(?i)spain|испани|es\d|es-|\bES\b", text))
 
 
+PROTOCOL_RE = re.compile(
+    r"(?i)\b(vless|vmess|trojan|shadowsocks|ss|hysteria2?|hy2|tuic|wireguard|wg|socks|http)\b"
+)
+TRANSPORT_RE = re.compile(
+    r"(?i)\b(grpc|xhttp|splithttp|tcp|ws|websocket|kcp|mkcp|h2|httpupgrade|reality|tls|xtls)\b"
+)
+
+
 def protocol_summary(text):
-    protos, transports = _protocols_and_transports(text)
-    return sorted(protos), sorted(transports)
+    protos = sorted(set(m.group(1).lower() for m in PROTOCOL_RE.finditer(text)))
+    transports = sorted(set(m.group(1).lower() for m in TRANSPORT_RE.finditer(text)))
+    return protos, transports
+
+
+def sub_url_candidates(sub):
+    """До 4 альтернативных URL: оригинал, без cdn., api/sub поддомены, /api/sub/."""
+    cands = [sub]
+    try:
+        parsed = urlsplit(sub)
+        host = parsed.hostname or ""
+        path = parsed.path or ""
+        query = parsed.query or ""
+        scheme = parsed.scheme or "https"
+        port = parsed.port
+
+        alt_hosts = []
+        if host.startswith("cdn."):
+            base = host[4:]
+            alt_hosts.extend([base, f"api.{base}", f"sub.{base}"])
+        elif host.startswith("api.") or host.startswith("sub.") or host.startswith("app."):
+            base = host.split(".", 1)[1]
+            alt_hosts.extend([f"cdn.{base}", base])
+        elif host.startswith("www."):
+            alt_hosts.append(host[4:])
+        else:
+            alt_hosts.extend([f"cdn.{host}", f"api.{host}"])
+
+        for h in alt_hosts:
+            if port:
+                u = f"{scheme}://{h}:{port}{path}"
+            else:
+                u = f"{scheme}://{h}{path}"
+            if query:
+                u += f"?{query}"
+            cands.append(u)
+
+        if "/sub/" in path:
+            uuid_part = path.split("/sub/", 1)[-1].rstrip("/")
+            cands.append(f"{scheme}://{host}/api/sub/{uuid_part}")
+    except Exception:
+        pass
+
+    seen = set()
+    out = []
+    for c in cands:
+        if c not in seen:
+            seen.add(c)
+            out.append(c)
+    return out[:4]
 
 
 def publish(uuid, data):
@@ -418,40 +450,129 @@ def publish(uuid, data):
             print(f"[purge] {uuid}: {e}")
 
 
-def refresh_sub_url(base, uuid_raw, s, hdr):
-    """
-    Перепроверяет актуальный sub_url в кабинете по UUID.
-    Пробует несколько эндпоинтов. Возвращает (new_sub, source) или (None, None).
-    """
-    candidates = [
-        f"{base}/clients/{uuid_raw}",
-        f"{base}/client/{uuid_raw}",
-        f"{base}/clients?id={uuid_raw}",
-        f"{base}/clients?uuid={uuid_raw}",
-    ]
-    for url in candidates:
+def process_client(c, base_hdr):
+    res = {
+        "uuid": None, "status": "skip",
+        "sub": None, "used_sub": None,
+        "has_spain": False, "lines": 0,
+        "protos": [], "transports": [],
+        "state_entry": None, "msg": "",
+    }
+
+    if not isinstance(c, dict):
+        res["uuid"] = "?"
+        return res
+
+    uuid_raw = c.get("uuid") or c.get("id") or c.get("sub_id")
+    sub = c.get("sub_url") or c.get("subscription_url") or c.get("link")
+    if not uuid_raw or not isinstance(sub, str) or not sub.startswith("http"):
+        res["uuid"] = str(uuid_raw)
+        res["sub"] = sub
+        return res
+
+    uuid = re.sub(r"[^\w.-]", "_", str(uuid_raw))
+    res["uuid"] = uuid
+    res["sub"] = sub
+
+    h = urlsplit(sub).hostname
+    if h:
+        _DOH_HOSTS.add(h)
+
+    s = get_session()
+    sh = {
+        "User-Agent": pick_ua(),
+        "Accept": "*/*",
+        "Accept-Language": random.choice(ACCEPT_LANG),
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+        "X-HWID": "tv1n-sync-bot-0001",
+        "x-device-os": "Linux",
+        "x-device-model": "SyncBot",
+    }
+
+    out_path = OUT_DIR / f"{uuid}.txt"
+    old_text = None
+    if out_path.exists():
         try:
-            r = fetch_with_happ_retry(url, s, hdr)
-            if r.status_code != 200 or not r.content:
-                continue
-            try:
-                j = r.json()
-            except Exception:
-                continue
-            obj = j
-            if isinstance(obj, dict):
-                for k in ("client", "data", "item", "result"):
-                    if isinstance(obj.get(k), dict):
-                        obj = obj[k]
-                        break
-            if isinstance(obj, dict):
-                new_sub = (obj.get("sub_url") or obj.get("subscription_url")
-                           or obj.get("link"))
-                if isinstance(new_sub, str) and new_sub.startswith("http"):
-                    return new_sub, url
+            old_text = out_path.read_text(encoding="utf-8", errors="ignore")
         except Exception:
+            old_text = None
+
+    text = ""
+    r_code = 0
+    used_sub = sub
+    last_err = None
+    for cand in sub_url_candidates(sub):
+        ch = urlsplit(cand).hostname
+        if ch:
+            _DOH_HOSTS.add(ch)
+        try:
+            r = fetch_with_happ_retry(cand, s, sh, tries=1)
+            r_code = r.status_code
+            t = (r.text or "").strip()
+            if r_code == 200 and t and not t.startswith("<"):
+                text = t
+                used_sub = cand
+                break
+        except Exception as e:
+            last_err = e
             continue
-    return None, None
+
+    res["used_sub"] = used_sub
+
+    if text:
+        if text.startswith("aHR0c"):
+            try:
+                dec = base64.b64decode(text + "==").decode("utf-8", errors="ignore").strip()
+                if dec.startswith("http"):
+                    dh = urlsplit(dec).hostname
+                    if dh:
+                        _DOH_HOSTS.add(dh)
+                    r = fetch_with_happ_retry(dec, s, sh, tries=1)
+                    t2 = (r.text or "").strip()
+                    if r.status_code == 200 and t2:
+                        text = t2
+            except Exception:
+                pass
+
+        protos, transports = protocol_summary(text)
+        res["protos"] = protos
+        res["transports"] = transports
+        res["has_spain"] = has_spain(text)
+        res["lines"] = len([l for l in text.splitlines() if l.strip()])
+
+        if not is_healthy(old_text, text):
+            res["status"] = "guard"
+            return res
+
+        write_atomic(out_path, text)
+        cache_put(f"sub_{uuid}.txt", text.encode("utf-8"))
+        res["state_entry"] = {
+            "sha256": sha256(text),
+            "lines": res["lines"],
+            "ts": int(time.time()),
+            "has_spain": res["has_spain"],
+            "sub_url": used_sub,
+            "protos": protos,
+            "transports": transports,
+        }
+        publish(uuid, text.encode("utf-8"))
+        res["status"] = "ok"
+        return res
+
+    if r_code == 403:
+        res["status"] = "denied"
+    elif last_err is not None:
+        res["status"] = "error"
+        res["msg"] = str(last_err)
+    else:
+        res["status"] = "error"
+
+    if not out_path.exists():
+        cb = cache_get(f"sub_{uuid}.txt")
+        if cb:
+            write_atomic(out_path, cb.decode("utf-8", errors="ignore"))
+    return res
 
 
 def main():
@@ -463,7 +584,8 @@ def main():
         h = urlsplit(m).hostname if "://" in m else m
         if h:
             _DOH_HOSTS.add(h)
-    s = session()
+
+    s = get_session()
     base_hdr = {
         "Authorization": f"Bearer {API_TOKEN}",
         "User-Agent": UA_PRIMARY,
@@ -477,13 +599,11 @@ def main():
     }
 
     raw_clients = None
-    base_used = None
     for base in ms:
         try:
-            r = fetch_with_happ_retry(f"{base}/clients", s, base_hdr)
+            r = fetch_with_happ_retry(f"{base}/clients", s, base_hdr, tries=2)
             if r.status_code == 200 and r.content:
                 raw_clients = r.content
-                base_used = base
                 cache_put("clients.json", raw_clients)
                 break
             else:
@@ -528,130 +648,47 @@ def main():
     ok, denied, errored, skipped, guarded = [], [], [], [], []
     refreshed = []
 
-    for c in clients:
-        if not isinstance(c, dict):
-            skipped.append("?")
-            continue
-        uuid_raw = c.get("uuid") or c.get("id") or c.get("sub_id")
-        sub = c.get("sub_url") or c.get("subscription_url") or c.get("link")
-        if not uuid_raw or not isinstance(sub, str) or not sub.startswith("http"):
-            skipped.append(str(uuid_raw))
-            print(f"[skip] uuid={uuid_raw} sub={sub!r} — нет валидного sub_url")
-            continue
-        uuid = re.sub(r"[^\w.-]", "_", str(uuid_raw))
-
-        # === Перепроверка sub_url в кабинете ===
-        if base_used:
-            new_sub, src = refresh_sub_url(base_used, uuid_raw, s, base_hdr)
-            if new_sub:
-                if new_sub != sub:
-                    print(f"[refresh] {uuid}: sub_url изменился")
-                    print(f"[refresh]   было:  {sub}")
-                    print(f"[refresh]   стало: {new_sub}")
-                    print(f"[refresh]   источник: {src}")
-                    refreshed.append(uuid)
-                    sub = new_sub
-                else:
-                    print(f"[refresh] {uuid}: sub_url актуален ({src})")
-            else:
-                print(f"[refresh] {uuid}: не удалось перепроверить, используем старый")
-
-        h = urlsplit(sub).hostname
-        if h:
-            _DOH_HOSTS.add(h)
-
-        sh = {
-            "User-Agent": pick_ua(),
-            "Accept": "*/*",
-            "Accept-Language": random.choice(ACCEPT_LANG),
-            "Cache-Control": "no-cache",
-            "Pragma": "no-cache",
-            "X-HWID": "tv1n-sync-bot-0001",
-            "x-device-os": "Linux",
-            "x-device-model": "SyncBot",
-        }
-        out_path = OUT_DIR / f"{uuid}.txt"
-        old_text = None
-        if out_path.exists():
+    t_start = time.time()
+    results = []
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+        futs = {ex.submit(process_client, c, base_hdr): c for c in clients}
+        for fut in as_completed(futs):
             try:
-                old_text = out_path.read_text(encoding="utf-8", errors="ignore")
-            except Exception:
-                old_text = None
+                res = fut.result()
+            except Exception as e:
+                print(f"[thread-err] {e}")
+                continue
+            results.append(res)
 
-        print(f"[diag] === {uuid} ===")
-        print(f"[diag] sub_url={sub}")
-        if old_text is not None:
-            op, ot = protocol_summary(old_text)
-            print(f"[diag] old: len={len(old_text)} "
-                  f"lines={len([l for l in old_text.splitlines() if l.strip()])} "
-                  f"has_spain={has_spain(old_text)} protos={op} transports={ot}")
+    for res in results:
+        u = res.get("uuid")
+        st = res.get("status")
+        used = res.get("used_sub")
+        orig_sub = res.get("sub")
+        if used and orig_sub and used != orig_sub:
+            refreshed.append(u)
+            print(f"[refresh] {u}: sub_url заменён на {used}")
+        if st == "ok":
+            ok.append(u)
+            if res.get("state_entry"):
+                state[u] = res["state_entry"]
+            print(f"[ok] {u} записан, lines={res.get('lines')} "
+                  f"has_spain={res.get('has_spain')} "
+                  f"protos={res.get('protos')} transports={res.get('transports')}")
+        elif st == "denied":
+            denied.append(u)
+            print(f"[403] {u} — панель отказала (все кандидаты)")
+        elif st == "guard":
+            guarded.append(u)
+            print(f"[guard] {u} — пропуск перезаписи")
+        elif st == "skip":
+            skipped.append(u)
         else:
-            print("[diag] old: файла нет")
+            errored.append(u)
+            print(f"[err] {u}: {res.get('msg','')} — last-known-good")
 
-        try:
-            r = fetch_with_happ_retry(sub, s, sh)
-            text = r.text.strip()
-            np_, nt = protocol_summary(text)
-            print(f"[diag] fetch: status={r.status_code} len={len(text)} "
-                  f"has_spain={has_spain(text)} protos={np_} transports={nt}")
-
-            if text.startswith("aHR0c"):
-                try:
-                    dec = base64.b64decode(text + "==").decode("utf-8", errors="ignore").strip()
-                    if dec.startswith("http"):
-                        dh = urlsplit(dec).hostname
-                        if dh:
-                            _DOH_HOSTS.add(dh)
-                        print(f"[diag] base64 -> {dec}")
-                        r = fetch_with_happ_retry(dec, s, sh)
-                        text = r.text.strip()
-                        np_, nt = protocol_summary(text)
-                        print(f"[diag] base64 fetch: status={r.status_code} len={len(text)} "
-                              f"has_spain={has_spain(text)} protos={np_} transports={nt}")
-                except Exception as e:
-                    print(f"[diag] base64 err: {e}")
-
-            if r.status_code == 200 and text and not text.startswith("<"):
-                if not is_healthy(old_text, text):
-                    guarded.append(uuid)
-                    print(f"[guard] {uuid} — пропуск перезаписи")
-                    continue
-                write_atomic(out_path, text)
-                cache_put(f"sub_{uuid}.txt", text.encode("utf-8"))
-                state[uuid] = {
-                    "sha256": sha256(text),
-                    "lines": len([l for l in text.splitlines() if l.strip()]),
-                    "ts": int(time.time()),
-                    "has_spain": has_spain(text),
-                    "sub_url": sub,
-                    "protos": np_,
-                    "transports": nt,
-                }
-                publish(uuid, text.encode("utf-8"))
-                ok.append(uuid)
-                print(f"[ok] {uuid} записан, lines={state[uuid]['lines']} "
-                      f"has_spain={state[uuid]['has_spain']}")
-            elif r.status_code == 403:
-                denied.append(uuid)
-                print(f"[403] {uuid} — панель отказала")
-            else:
-                errored.append(uuid)
-                print(f"[{r.status_code}] {uuid} — last-known-good")
-                if not out_path.exists():
-                    cb = cache_get(f"sub_{uuid}.txt")
-                    if cb:
-                        write_atomic(out_path, cb.decode("utf-8", errors="ignore"))
-                        print(f"[last-known] {uuid} восстановлен из кэша")
-        except Exception as e:
-            errored.append(uuid)
-            print(f"[err] {uuid}: {e} — last-known-good")
-            if not out_path.exists():
-                cb = cache_get(f"sub_{uuid}.txt")
-                if cb:
-                    write_atomic(out_path, cb.decode("utf-8", errors="ignore"))
-                    print(f"[last-known] {uuid} восстановлен из кэша")
-
-        time.sleep(random.uniform(0.25, 1.4))
+    elapsed = time.time() - t_start
+    print(f"[timing] обработка клиентов: {elapsed:.1f}s (workers={MAX_WORKERS})")
 
     save_state(state)
 
@@ -705,7 +742,7 @@ def main():
     print(f"ИТОГО: всего={len(clients)}  обновлено(200)={len(ok)}  "
           f"403_панель={len(denied)}  ошибки={len(errored)}  "
           f"пропущено={len(skipped)}  защита={len(guarded)}  "
-          f"обновлено_ссылок={len(refreshed)}")
+          f"замен_url={len(refreshed)}  время={elapsed:.1f}s")
     print(f"готово: {len(ok)} подписок обновлено и опубликовано")
 
     print("=" * 50)
@@ -720,7 +757,7 @@ def main():
     elif len(ok) > 0:
         print(f"✅ ВСЁ ОК: {len(ok)} подписок обновлено, {len(denied)}×403, "
               f"агрегат={'да' if agg_written else 'нет'}, "
-              f"ссылок обновлено={len(refreshed)}")
+              f"замен_url={len(refreshed)}, время={elapsed:.1f}s")
     else:
         print("⚠️  ВНИМАНИЕ: нет обновлений")
     print("=" * 50)
